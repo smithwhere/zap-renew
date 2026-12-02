@@ -190,25 +190,28 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
                 body = '<h1>Dashboard</h1>'
             else:
                 body = """
-                    <meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">
+                    <script type="application/json">{"turnstileSiteKey":"0x123456789example"}</script>
                     <input type="email">
                     <div id="challenge"></div>
-                    <button onclick="if (window.token === 'solved-token')
-                        document.querySelector('#otp').hidden = false">Continue with email</button>
+                    <button onclick="window.submitRequested = true;
+                        if (window.token === 'solved-token') document.querySelector('#otp').hidden = false">
+                        Continue with email</button>
                     <div id="otp" hidden><input autocomplete="one-time-code"
                         oninput="if (this.value === '012345') location.href='/en/dashboard'"></div>
+                    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"></script>
                     <script>
-                        window.turnstile = {
-                            render: function (el, options) { window.options = options; return 'widget'; }
-                        };
                         window.turnstile.render(document.querySelector('#challenge'), {
                             sitekey: '0x123456789example',
-                            callback: token => { window.token = token; }
+                            callback: token => {
+                                window.token = token;
+                                if (window.submitRequested && token === 'solved-token')
+                                    document.querySelector('#otp').hidden = false;
+                            }
                         });
                     </script>
                 """
             await route.fulfill(content_type='text/html', body=body, headers={
-                'Content-Security-Policy': "script-src 'unsafe-inline'",
+                'Content-Security-Policy': "script-src 'unsafe-inline' https://challenges.cloudflare.com",
             })
 
         await self.context.route('**/*', dispatch)
@@ -218,7 +221,7 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         solver = AsyncMock(return_value={'token': 'solved-token', 'user_agent': None})
         with patch('zapx.solve_turnstile', solver):
             await self.flow.login('customer@example.test', mailbox, 15, solver_api_key='example-key')
-        solver.assert_awaited_once_with('example-key', LOGIN, '0x123456789example', action=None, data=None)
+        solver.assert_awaited_once_with('example-key', LOGIN, '0x123456789example')
         mailbox.wait_for_code.assert_called_once_with(41, 15, 'customer@example.test')
         self.assertEqual(self.page.url, DASHBOARD)
 
