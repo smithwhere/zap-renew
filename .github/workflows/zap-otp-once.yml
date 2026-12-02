@@ -1,0 +1,97 @@
+name: Read ZAP sign-in mail
+on:
+  push:
+    branches:
+      - test/zap-otp-browser-mx688z5s
+permissions:
+  contents: read
+jobs:
+  read-code:
+    if: github.event.head_commit.message == 'Read current ZAP login mail once mx688z5s'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Read one recent ZAP verification email
+        env:
+          ZAP_ACCOUNT: ${{ secrets.ZAP_ACCOUNT || secrets.ACCOUNTS_ZAP || secrets.ACCOUNTS }}
+          QQ_MAIL_AUTH_CODE: ${{ secrets.QQ_MAIL_AUTH_CODE }}
+        run: |
+          python - <<'PY'
+          import base64, imaplib, os, subprocess, time
+          from datetime import datetime, timedelta, timezone
+          from email import policy
+          from email.parser import BytesParser
+          from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from zapx import AUTH_LABEL, AUTH_SUBJECT, FlowError, mailbox_for, verification_code
+
+          account = os.environ['ZAP_ACCOUNT'].split(',', 1)[0].split(':', 1)[0].strip()
+          if not account.casefold().endswith('@qq.com'):
+              raise SystemExit('QQ account configuration is missing')
+          mailbox = mailbox_for(account, os.environ)
+          code = None
+          try:
+              mailbox.connect()
+              mailbox.next_uid()
+              since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime('%d-%b-%Y')
+              status, rows = mailbox.connection.uid('SEARCH', None, 'SINCE', since, 'OR', 'FROM', '"zap"', 'SUBJECT', '"code"')
+              if status != 'OK':
+                  raise FlowError('Unable to search the inbox')
+              ids = sorted(map(int, (rows[0] or b'').split()), reverse=True) if rows else []
+              for uid in ids[:12]:
+                  ident = str(uid)
+                  status, data = mailbox.connection.uid('FETCH', ident,
+                      '(INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO DELIVERED-TO X-ORIGINAL-TO ENVELOPE-TO SUBJECT DATE)])')
+                  header = next((item for item in data if isinstance(item, tuple)), None) if status == 'OK' else None
+                  if not header:
+                      continue
+                  msg = BytesParser(policy=policy.default).parsebytes(header[1], headersonly=True)
+                  domain = parseaddr(str(msg.get('From', '')))[1].rpartition('@')[2].casefold()
+                  if domain != 'zap-hosting.com' and not domain.endswith('.zap-hosting.com'):
+                      continue
+                  recipients = [str(value) for field in ('To', 'Delivered-To', 'X-Original-To', 'Envelope-To')
+                                for value in msg.get_all(field, [])]
+                  if account.casefold() not in {address.casefold() for _, address in getaddresses(recipients)}:
+                      continue
+                  subject = str(msg.get('Subject', ''))
+                  if not (AUTH_SUBJECT.search(subject) or AUTH_LABEL.search(subject)):
+                      continue
+                  date = imaplib.Internaldate2tuple(header[0])
+                  try:
+                      received = time.mktime(date) if date else parsedate_to_datetime(str(msg['Date'])).timestamp()
+                  except (ValueError, TypeError):
+                      continue
+                  if received < 1796221840 or received > time.time() + 30:
+                      continue
+                  status, data = mailbox.connection.uid('FETCH', ident, '(BODY.PEEK[])')
+                  if status == 'OK':
+                      for item in data:
+                          if isinstance(item, tuple):
+                              code = verification_code(item[1], account)
+                              if code:
+                                  break
+                  if code:
+                      break
+          except (FlowError, OSError, imaplib.IMAP4.error, ValueError) as failure:
+              print('Mailbox read failed:', type(failure).__name__)
+          finally:
+              mailbox.close()
+          if code is None:
+              print('No recent matching ZAP login code was found')
+          else:
+              public_key = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAj0tvGaGUl7jnz19caKEd\nVc2RjwrsLCRVRB5M14FZbwb1qYyyZVuUduCyqLJZi6KwnAprkplfxyD1c4bA1wTR\nCYPjrFgDf9kDTG1MOkYMUYfhyMfhVVHU0s5N98OMhzYlEQ71eF8zneKOIPuNkjEO\nAkpnJtrw6ZMm5mC3Bez7xJleOV1wmtEGUkibAQfzd8oyZBkOfaBM+6SK/vL1EmER\n8usmxSNYiSP7318po2aI/vrByQbILVIDPK6t/AHYsRBny/BhiPvX8dSsBRMexNHB\n+eRp2sNyoq4rQvLcHQnSe6ZkcEdcRghMMFYbUIcBK2IFPKl3RXaclBe8orOnH1Rf\nUrHzcBm2Sz/QtlAR8B/338fmtJHcBo+ZIOMYOqYmUNqHmBXxhNtx2UBO/783dkDu\nS1ulOnpVdou4/dFIXHHyCltqejFJfX7Khi065vSPDXJwEbSxttjNNV3gkLpjpfOF\n5ZASl3a9pUbRRLAB/3PKSOAiUGDm4ULr/ursnsQZ9tgVAgMBAAE=\n-----END PUBLIC KEY-----\n"
+              with TemporaryDirectory() as directory:
+                  key_path = Path(directory) / 'public.pem'
+                  key_path.write_text(public_key, encoding='ascii')
+                  encrypted = subprocess.run(['openssl', 'pkeyutl', '-encrypt', '-pubin', '-inkey', str(key_path),
+                                              '-pkeyopt', 'rsa_padding_mode:oaep', '-pkeyopt', 'rsa_oaep_md:sha256',
+                                              '-pkeyopt', 'rsa_mgf1_md:sha256'], input=code.encode('ascii'),
+                                             check=True, capture_output=True).stdout
+              print('SEALED_ZAP_OTP ' + base64.b64encode(encrypted).decode('ascii'))
+          PY
