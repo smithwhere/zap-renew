@@ -220,6 +220,16 @@ class ZapX:
 
     async def login(self, email, mailbox, timeout):
         phase = '打开 ZapX 登录页'
+        post_statuses = []
+
+        def record_response(response):
+            host = urlsplit(response.url).hostname
+            if response.request.method == 'POST' and (
+                host == 'zap-hosting.com' or (host and host.endswith('.zap-hosting.com'))
+            ):
+                post_statuses.append(response.status)
+
+        self.page.on('response', record_response)
         try:
             if not matches_url(self.page.url, LOGIN_URL):
                 response = await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
@@ -261,14 +271,32 @@ class ZapX:
             phase = '跳转到 ZapX Dashboard'
             await self.page.wait_for_url(lambda url: matches_url(url, DASHBOARD_URL), timeout=TIMEOUT_MS)
         except BrowserTimeout:
+            details = []
+            if post_statuses:
+                details.append('ZAP POST 状态 ' + ', '.join(str(status) for status in post_statuses[:8]))
+            else:
+                details.append('未收到 ZAP POST 响应')
             try:
-                challenge = ('just a moment' in (await self.page.title()).lower()
-                             or await self.page.locator('#challenge-form, #challenge-running').first.is_visible())
+                challenge = (
+                    'just a moment' in (await self.page.title()).lower()
+                    or await self.page.locator(
+                        '#challenge-form, #challenge-running, iframe[src*="challenges.cloudflare.com"]:visible',
+                    ).first.is_visible()
+                )
+                if challenge:
+                    details.append('网站显示额外验证')
+                if await self.page.get_by_role('heading', name='Enter code', exact=True).is_visible():
+                    details.append('页面已显示 Enter code 标题')
+                elif await self.page.locator(EMAIL_INPUT).first.is_visible():
+                    details.append('页面仍显示邮箱输入框')
+                visible_errors = self.page.locator('[role=alert]:visible, [data-type=error]:visible')
+                if any(text.strip() for text in await visible_errors.all_text_contents()):
+                    details.append('页面显示错误提示')
             except BrowserError:
-                challenge = False
-            if challenge:
-                raise FlowError(f'等待{phase}时遇到网站的额外验证页面') from None
-            raise FlowError(f'等待{phase}超时') from None
+                pass
+            raise FlowError(f'等待{phase}超时（{"；".join(details)}）') from None
+        finally:
+            self.page.remove_listener('response', record_response)
 
     async def select_legacy_control(self, controls, service_name):
         entries = []
