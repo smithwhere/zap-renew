@@ -1,6 +1,6 @@
 # ZAP-Hosting VPS 保活脚本
 
-脚本在 [ZapX 登录页](https://zap-hosting.com/en/login) 输入邮箱，通过 QQ 邮箱或 Zoho Mail 的 IMAP 获取本次登录的六位验证码。进入 Dashboard 后，从 **My services → Open in Legacy Panel** 打开原 VPS 的详情页，停留后刷新。VPS 继续由 Legacy Panel 管理。[ZAP-Hosting 官方说明](https://zap-hosting.com/en/blog/legacy-panel-sign-in-only-through-zapx)
+脚本在 [ZapX 登录页](https://zap-hosting.com/en/login) 输入邮箱，通过 QQ 邮箱或 Zoho Mail 的 IMAP 获取本次登录的六位验证码。进入 Dashboard 后，从 **My services → Open in Legacy Panel** 打开原 VPS 的旧面板。出现 Cookie 提示时选择 **Accept all**，访问 **Monitoring** 后返回 **Overview**，默认停留 10 秒再刷新。VPS 继续由 Legacy Panel 管理。[ZAP-Hosting 官方说明](https://zap-hosting.com/en/blog/legacy-panel-sign-in-only-through-zapx)
 
 ## 配置收件邮箱
 
@@ -36,7 +36,7 @@
 
 在 **Actions → ZAP Renew → Run workflow** 中选分支并手动运行。工作流的 `ZAP_VPS_URL` 指向当前 Legacy VPS overview。修改目标时使用目标 VPS 的完整 Legacy overview 地址，例如 `https://legacy.zap-hosting.com/en/customer/vserver/show/<id>/overview/`。
 
-GitHub Actions 的每次执行均使用新浏览器会话。当前工作流由手动触发。运行成功表示已进入并刷新指定 VPS 页面。QQ SMTP 接受投递后，由邮件服务商负责投递到收件箱。独立的失败通知工作流会在主工作流失败或超时时发送运行链接。
+GitHub Actions 的每次执行均使用新浏览器会话。当前工作流由手动触发。运行成功表示已加载指定 VPS 的 Monitoring 并刷新 Overview。旧面板按钮没有打开新页时，脚本在同一浏览器会话中访问配置的 Overview 地址，并校验页面已通过认证。QQ SMTP 接受投递后，由邮件服务商负责投递到收件箱。独立的失败通知工作流会在主工作流失败或超时时发送运行链接。
 
 ## 本地和青龙面板
 
@@ -55,11 +55,11 @@ playwright install chromium
 python zap-renew.py --interactive-login
 ```
 
-在打开的 Chromium 窗口，用当前 ZAP 邮箱完成官方登录、邮件验证码和页面要求的验证。脚本进入 Dashboard 后会自动打开指定 VPS 的 Legacy Panel 页面并刷新。本地会话有效期间，后续运行可以复用。
+在打开的 Chromium 窗口，用当前 ZAP 邮箱完成官方登录、邮件验证码和页面要求的验证。脚本进入 Dashboard 后会执行同样的 Legacy Panel 保活步骤。本地会话有效期间，后续运行可以复用。
 
 旧配置名 `ACCOUNTS_ZAP` 和 `ACCOUNTS` 仍可用，优先级低于 `ZAP_ACCOUNT`。如需处理多账号，验证码应进入对应的收件箱。各账号使用不同的邮箱凭据或目标 VPS 时分别运行脚本。
 
-运行 `python -m unittest discover -s tests -v` 可以使用本地夹具验证新验证码、旧面板跳转和页面刷新。
+运行 `python -m unittest discover -s tests -v` 可以使用本地夹具验证新验证码、旧面板跳转、Monitoring 和 Overview 刷新。
 
 ## 许可
 

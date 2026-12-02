@@ -159,7 +159,8 @@ async def run_account(browser, email, target, mailbox, stay_duration, otp_timeou
 
         Logger.log('VPS', '从 My services 打开旧面板', 'WAIT')
         await flow.open_legacy(os.environ.get('ZAP_SERVICE_NAME', '').strip())
-        Logger.log('保活', f'已到指定 VPS 页面，停留 {stay_duration} 秒后刷新', 'WAIT')
+        await flow.visit_monitoring()
+        Logger.log('保活', f'已查看 Monitoring 并返回 Overview，停留 {stay_duration} 秒后刷新', 'WAIT')
         await flow.refresh(stay_duration)
         if persist:
             try:

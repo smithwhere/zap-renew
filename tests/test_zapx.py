@@ -13,6 +13,10 @@ DASHBOARD = 'https://zap-hosting.com/en/dashboard'
 SERVICES = 'https://zap-hosting.com/en/services'
 TARGET = 'https://legacy.zap-hosting.com/en/customer/vserver/show/123456/overview/'
 WRONG = TARGET.replace('123456', '987654')
+MONITORING = TARGET.replace('/overview/', '/monitoring/')
+OVERVIEW_HTML = '<title>Overview - ZAP-Hosting</title><h1>VPS overview</h1>'
+MONITORING_HTML = '<title>Resource Monitor - ZAP-Hosting</title><h2>Resource Monitor</h2>'
+COOKIE_HTML = """<button onclick="document.cookie='consent=all; path=/';this.remove()">Accept all</button>"""
 
 
 def mail(sender, body, subject='Your ZapX sign-in code', html=False, recipient='customer@example.test'):
@@ -131,8 +135,8 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
                   <article><h3>Right server</h3><button onclick="window.open('/migrate')">Migrate to ZapX</button><button onclick="window.open('{TARGET}')">Open in Legacy Panel</button></article>
                 """
             else:
-                body = '<h1>VPS overview</h1>'
-            await route.fulfill(content_type='text/html', body='<title>Panel</title>' + body)
+                body = OVERVIEW_HTML
+            await route.fulfill(content_type='text/html', body=body)
 
         await self.context.route('**/*', dispatch)
         await self.page.goto(LOGIN)
@@ -225,6 +229,41 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.goto(DASHBOARD)
         with self.assertRaisesRegex(FlowError, '403'):
             await self.flow.open_legacy()
+
+    async def test_legacy_fallback_visits_monitoring_with_cookie_then_refreshes_overview(self):
+        visited = []
+        legacy_requested = False
+
+        async def dispatch(route):
+            nonlocal legacy_requested
+            url = route.request.url
+            visited.append(url)
+            if url == DASHBOARD:
+                body = """<button onclick="fetch('/prepare-legacy', {method: 'POST'})">Open in Legacy Panel</button>"""
+            elif url == 'https://zap-hosting.com/prepare-legacy':
+                legacy_requested = True
+                await route.fulfill(status=204)
+                return
+            elif url == MONITORING:
+                self.assertIn('consent=all', (await route.request.all_headers()).get('cookie', ''))
+                body = MONITORING_HTML
+            else:
+                self.assertEqual(url, TARGET)
+                self.assertTrue(legacy_requested)
+                body = OVERVIEW_HTML + COOKIE_HTML
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(DASHBOARD)
+        with patch('zapx.LEGACY_FALLBACK_SECONDS', 0.5, create=True), patch('zapx.TIMEOUT_MS', 1500):
+            await self.flow.open_legacy()
+        await self.flow.visit_monitoring()
+        await self.flow.refresh(0)
+        self.assertEqual(visited, [
+            DASHBOARD, 'https://zap-hosting.com/prepare-legacy',
+            TARGET, MONITORING, TARGET, TARGET,
+        ])
+        self.assertEqual(self.flow.page.url, TARGET)
 
     async def test_service_name_never_uses_a_siblings_legacy_link(self):
         async def dispatch(route):

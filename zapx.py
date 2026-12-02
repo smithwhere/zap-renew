@@ -28,6 +28,7 @@ OTP_INPUT = ('input[autocomplete=one-time-code]:visible, input[inputmode=numeric
              'input[placeholder*="code" i]:visible')
 TIMEOUT_MS = 30000
 INTERACTIVE_LOGIN_TIMEOUT_MS = 300000
+LEGACY_FALLBACK_SECONDS = 8
 
 
 LOGIN_ERROR_PATTERNS = (
@@ -233,10 +234,17 @@ class ZapX:
         except BrowserTimeout:
             raise FlowError('等待在本地浏览器完成 ZapX 登录超时') from None
 
-    async def accept_cookies(self):
-        button = self.page.get_by_role('button', name='Accept all', exact=True)
-        if await button.first.is_visible():
-            await button.first.click(timeout=5000)
+    async def accept_cookies(self, *, wait_for_banner=False):
+        button = self.page.get_by_role('button', name=re.compile(r'^Accept all$', re.I)).first
+        if wait_for_banner:
+            try:
+                await button.wait_for(timeout=3000)
+            except BrowserTimeout:
+                return
+        if await button.is_visible():
+            await button.click(timeout=5000)
+            if wait_for_banner:
+                await button.wait_for(state='hidden', timeout=5000)
 
     async def login(self, email, mailbox, timeout):
         phase = '打开 ZapX 登录页'
@@ -394,6 +402,7 @@ class ZapX:
         control = await self.select_legacy_control(controls, service_name)
 
         context = self.page.context
+        source_url = self.page.url
         others = set(context.pages) - {self.page}
         responses = []
 
@@ -404,11 +413,11 @@ class ZapX:
         context.on('response', record)
         try:
             await control.click()
-            deadline = time.monotonic() + TIMEOUT_MS / 1000
+            started = time.monotonic()
+            deadline = started + TIMEOUT_MS / 1000
             while time.monotonic() < deadline:
-                for page in context.pages:
-                    if page in others:
-                        continue
+                candidates = [page for page in context.pages if page not in others]
+                for page in candidates:
                     if matches_url(page.url, self.target):
                         await page.wait_for_load_state('domcontentloaded', timeout=TIMEOUT_MS)
                         if not matches_url(page.url, self.target):
@@ -419,15 +428,22 @@ class ZapX:
                         return
                     if self.is_other_vps(page.url):
                         raise FlowError('旧面板打开了其他 VPS，请确认 ZAP_SERVICE_NAME')
+                if (candidates == [self.page] and matches_url(self.page.url, source_url)
+                        and time.monotonic() - started >= LEGACY_FALLBACK_SECONDS):
+                    # The dashboard action can establish the Legacy session without a visible popup.
+                    response = await self.page.goto(self.target, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+                    await self.check_vps(self.page, response, '打开')
+                    return
                 await asyncio.sleep(0.25)
             raise FlowError('Open in Legacy Panel 未跳转到指定 VPS overview')
         finally:
             context.remove_listener('response', record)
 
-    async def check_vps(self, page, response, action):
+    async def check_vps(self, page, response, action, *, expected_url=None):
         if response is not None and response.status >= 400:
             raise FlowError(f'{action}后的 VPS 页面返回 HTTP {response.status}')
-        if not matches_url(page.url, self.target):
+        expected_url = expected_url or self.target
+        if not matches_url(page.url, expected_url):
             raise FlowError(f'{action}后浏览器未停留在指定 VPS 页面')
         title = (await page.title()).lower()
         error_heading = page.get_by_role('heading', name=re.compile(
@@ -436,6 +452,22 @@ class ZapX:
         if (any(text in title for text in ('just a moment', 'access denied', 'attention required'))
                 or await error_heading.is_visible()):
             raise FlowError(f'{action}后旧面板显示验证或拒绝页面')
+
+        if matches_url(expected_url, self.target):
+            ready = 'overview - zap-hosting' in title
+        else:
+            ready = await page.get_by_role('heading', name='Resource Monitor', exact=True).is_visible()
+        if not ready:
+            raise FlowError(f'{action}后未确认指定 VPS 页面已加载')
+
+    async def visit_monitoring(self):
+        await self.accept_cookies(wait_for_banner=True)
+        monitoring = self.target.rstrip('/').rsplit('/', 1)[0] + '/monitoring/'
+        response = await self.page.goto(monitoring, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        await self.check_vps(self.page, response, '打开 Monitoring', expected_url=monitoring)
+
+        response = await self.page.goto(self.target, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        await self.check_vps(self.page, response, '返回 Overview')
 
     async def refresh(self, stay_duration):
         await asyncio.sleep(stay_duration)
