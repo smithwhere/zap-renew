@@ -147,6 +147,22 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(WRONG, visited)
         self.assertNotIn('https://zap-hosting.com/migrate', visited)
 
+    async def test_login_reports_which_step_timed_out(self):
+        async def dispatch(route):
+            await route.fulfill(content_type='text/html', body='''
+                <input type="email" aria-label="Email address">
+                <button>Continue with email</button>
+            ''')
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(LOGIN)
+        mailbox = Mock()
+        mailbox.next_uid.return_value = 41
+        with patch('zapx.TIMEOUT_MS', 150):
+            with self.assertRaisesRegex(FlowError, '等待邮箱验证码输入框超时'):
+                await self.flow.login('customer@example.test', mailbox, 15)
+        mailbox.wait_for_code.assert_not_called()
+
     async def test_single_field_can_submit_without_a_verify_button(self):
         async def dispatch(route):
             body = """<input type="email" aria-label="Email address">

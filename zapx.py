@@ -10,6 +10,9 @@ from email.utils import getaddresses, parseaddr
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+from playwright.async_api import Error as BrowserError
+from playwright.async_api import TimeoutError as BrowserTimeout
+
 
 LOGIN_URL = 'https://zap-hosting.com/en/login'
 DASHBOARD_URL = 'https://zap-hosting.com/en/dashboard'
@@ -216,38 +219,56 @@ class ZapX:
             await button.first.click(timeout=5000)
 
     async def login(self, email, mailbox, timeout):
-        if not matches_url(self.page.url, LOGIN_URL):
-            await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
-        form = self.page.locator(EMAIL_INPUT).first
-        await form.wait_for(timeout=TIMEOUT_MS)
-        if not matches_url(self.page.url, LOGIN_URL):
-            raise FlowError('ZapX 登录页跳转到了意外地址')
-        await self.accept_cookies()
-        await form.fill(email)
-        start_uid = await asyncio.to_thread(mailbox.next_uid)
-        await self.page.get_by_role('button', name='Continue with email', exact=True).click()
+        phase = '打开 ZapX 登录页'
+        try:
+            if not matches_url(self.page.url, LOGIN_URL):
+                response = await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+                if response is not None and response.status >= 400:
+                    raise FlowError(f'ZapX 登录页返回 HTTP {response.status}')
+            phase = 'ZapX 邮箱登录表单'
+            form = self.page.locator(EMAIL_INPUT).first
+            await form.wait_for(timeout=TIMEOUT_MS)
+            if not matches_url(self.page.url, LOGIN_URL):
+                raise FlowError('ZapX 登录页跳转到了意外地址')
+            await self.accept_cookies()
+            await form.fill(email)
+            start_uid = await asyncio.to_thread(mailbox.next_uid)
+            phase = '发送邮箱验证码'
+            await self.page.get_by_role('button', name='Continue with email', exact=True).click()
 
-        fields = self.page.locator(OTP_INPUT)
-        await fields.first.wait_for(timeout=TIMEOUT_MS)
-        code = await asyncio.to_thread(mailbox.wait_for_code, start_uid, timeout, email)
-        if not re.fullmatch(r'https://zap-hosting\.com/en/login(?:/[^?#]*)?(?:[?#].*)?', self.page.url):
-            raise FlowError('ZapX 验证码页面地址已变化')
-        count = await fields.count()
-        if count == 6:
-            for field, digit in zip(await fields.all(), code):
-                # Some widgets update state on key events and advance focus themselves.
-                await field.press_sequentially(digit)
-        elif count == 1:
-            await fields.first.press_sequentially(code)
-        else:
-            raise FlowError('无法识别 ZapX 的验证码输入框')
+            phase = '邮箱验证码输入框'
+            fields = self.page.locator(OTP_INPUT)
+            await fields.first.wait_for(timeout=TIMEOUT_MS)
+            code = await asyncio.to_thread(mailbox.wait_for_code, start_uid, timeout, email)
+            if not re.fullmatch(r'https://zap-hosting\.com/en/login(?:/[^?#]*)?(?:[?#].*)?', self.page.url):
+                raise FlowError('ZapX 验证码页面地址已变化')
+            phase = '填写和提交邮箱验证码'
+            count = await fields.count()
+            if count == 6:
+                for field, digit in zip(await fields.all(), code):
+                    # Some widgets update state on key events and advance focus themselves.
+                    await field.press_sequentially(digit)
+            elif count == 1:
+                await fields.first.press_sequentially(code)
+            else:
+                raise FlowError('无法识别 ZapX 的验证码输入框')
 
-        submit = self.page.get_by_role('button', name=re.compile(
-            r'^(?:Verify(?: code| email| and (?:log in|continue))?|Confirm(?: code)?|Continue|Log in|Sign in)$', re.I,
-        )).filter(visible=True).first
-        if await submit.is_visible() and await submit.is_enabled():
-            await submit.click()
-        await self.page.wait_for_url(lambda url: matches_url(url, DASHBOARD_URL), timeout=TIMEOUT_MS)
+            submit = self.page.get_by_role('button', name=re.compile(
+                r'^(?:Verify(?: code| email| and (?:log in|continue))?|Confirm(?: code)?|Continue|Log in|Sign in)$', re.I,
+            )).filter(visible=True).first
+            if await submit.is_visible() and await submit.is_enabled():
+                await submit.click()
+            phase = '跳转到 ZapX Dashboard'
+            await self.page.wait_for_url(lambda url: matches_url(url, DASHBOARD_URL), timeout=TIMEOUT_MS)
+        except BrowserTimeout:
+            try:
+                challenge = ('just a moment' in (await self.page.title()).lower()
+                             or await self.page.locator('#challenge-form, #challenge-running').first.is_visible())
+            except BrowserError:
+                challenge = False
+            if challenge:
+                raise FlowError(f'等待{phase}时遇到网站的额外验证页面') from None
+            raise FlowError(f'等待{phase}超时') from None
 
     async def select_legacy_control(self, controls, service_name):
         entries = []
