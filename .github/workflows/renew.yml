@@ -17,11 +17,12 @@ jobs:
     timeout-minutes: 20
     env:
       ZAP_ACCOUNT: ${{ secrets.ZAP_ACCOUNT || secrets.ACCOUNTS_ZAP || secrets.ACCOUNTS }}
-      YESCAPTCHA_API_KEY: ${{ secrets.YESCAPTCHA_API_KEY }}
+      ZOHO_MAIL_APP_PASSWORD: ${{ secrets.ZOHO_MAIL_APP_PASSWORD }}
+      ZOHO_MAIL_USER: ${{ secrets.ZOHO_MAIL_USER }}
+      ZOHO_MAIL_HOST: ${{ vars.ZOHO_MAIL_HOST || 'imappro.zoho.com' }}
+      ZAP_SERVICE_NAME: ${{ vars.ZAP_SERVICE_NAME }}
       ZAP_PROXY_URL: ${{ secrets.ZAP_PROXY_URL }}
       STAY_DURATION: '10'
-      LOGIN_WAIT_DURATION: '3'
-      ZAP_BASE_URL: 'https://legacy.zap-hosting.com'
       ZAP_VPS_URL: 'https://legacy.zap-hosting.com/en/customer/vserver/show/623379/overview/'
       SMTP_HOST: 'smtp.qq.com'
       SMTP_PORT: '465'
@@ -46,23 +47,22 @@ jobs:
         if: steps.schedule_check.outputs.should_run == 'true'
         shell: bash
         run: |
-          if [ -z "$ZAP_ACCOUNT" ] || [ -z "$YESCAPTCHA_API_KEY" ]; then
-            echo '请在 Repository secrets 中配置 ZAP_ACCOUNT 和 YESCAPTCHA_API_KEY'
+          if [ -z "$ZAP_ACCOUNT" ] || [ -z "$ZOHO_MAIL_APP_PASSWORD" ]; then
+            echo '请在 Repository secrets 中配置 ZAP_ACCOUNT 和 ZOHO_MAIL_APP_PASSWORD'
             exit 1
           fi
           if [ -z "$SMTP_USERNAME" ] || [ -z "$SMTP_PASSWORD" ] || [ -z "$SMTP_TO" ]; then
             echo '请配置邮件通知所需的 SMTP_USERNAME、SMTP_PASSWORD、SMTP_TO secrets'
             exit 1
           fi
-      
+
       - name: Install dependencies
         if: steps.schedule_check.outputs.should_run == 'true'
         run: |
           pip install -r requirements.txt
           playwright install --with-deps chromium
-          sudo apt-get install -y xvfb xauth
-      
+
       - name: Run renew script
         if: steps.schedule_check.outputs.should_run == 'true'
-        run: xvfb-run python -u zap-renew.py
+        run: python -u zap-renew.py
         timeout-minutes: 15

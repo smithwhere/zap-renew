@@ -1,0 +1,342 @@
+"""ZapX's public sign-in UI and read-only Zoho verification mail."""
+import asyncio
+import imaplib
+import re
+import ssl
+import time
+from email import policy
+from email.parser import BytesParser
+from email.utils import getaddresses, parseaddr
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
+
+
+LOGIN_URL = 'https://zap-hosting.com/en/login'
+DASHBOARD_URL = 'https://zap-hosting.com/en/dashboard'
+LEGACY_HOST = 'legacy.zap-hosting.com'
+LEGACY_PATH = re.compile(r'/en/customer/vserver/show/(\d+)/overview/?')
+CODE = re.compile(r'(?<!\d)\d{6}(?!\d)', re.ASCII)
+AUTH_SUBJECT = re.compile(r'\b(?:otp|passcode|one[ -]time password|(?:your|zapx) (?:zapx )?code)\b', re.I)
+AUTH_LABEL = re.compile(r'\b(?:verification|sign[ -]?in|log[ -]?in|security|one[ -]time)\s+code\b', re.I)
+EMAIL_INPUT = 'input[type=email]:visible'
+OTP_INPUT = ('input[autocomplete=one-time-code]:visible, input[inputmode=numeric]:visible, '
+             'input[maxlength="1"]:visible, input[maxlength="6"]:visible, '
+             'input[name="code"]:visible, input[aria-label*="code" i]:visible, '
+             'input[placeholder*="code" i]:visible')
+TIMEOUT_MS = 30000
+
+
+class FlowError(RuntimeError):
+    """A fixed message safe to include in an Actions log."""
+
+
+class EmailText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.hidden = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('style', 'script', 'head'):
+            self.hidden = True
+        if tag == 'br':
+            self.parts.append('\n')
+
+    def handle_endtag(self, tag):
+        if tag in ('style', 'script', 'head'):
+            self.hidden = False
+        if tag in ('div', 'p', 'td', 'tr', 'li', 'h1', 'h2'):
+            self.parts.append('\n')
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def verification_code(raw, recipient):
+    message = BytesParser(policy=policy.default).parsebytes(raw)
+    sender = parseaddr(str(message.get('From', '')))[1]
+    domain = sender.rpartition('@')[2].lower()
+    if domain != 'zap-hosting.com' and not domain.endswith('.zap-hosting.com'):
+        return None
+
+    recipients = [str(value) for header in ('To', 'Delivered-To', 'X-Original-To', 'Envelope-To')
+                  for value in message.get_all(header, [])]
+    if recipient.casefold() not in {address.casefold() for _, address in getaddresses(recipients)}:
+        return None
+
+    subject = str(message.get('Subject', ''))
+    body = message.get_body(preferencelist=('plain', 'html'))
+    content = body.get_content() if body else ''
+    if body and body.get_content_subtype() == 'html':
+        parser = EmailText()
+        parser.feed(content)
+        content = ''.join(parser.parts)
+    if not (AUTH_SUBJECT.search(subject) or AUTH_LABEL.search(subject) or AUTH_LABEL.search(content)):
+        return None
+
+    standalone = {line.strip() for line in content.splitlines() if CODE.fullmatch(line.strip())}
+    codes = set(CODE.findall(subject)) | standalone
+    if not codes:
+        codes = set(CODE.findall(content))
+    return codes.pop() if len(codes) == 1 else None
+
+
+class ZohoMailbox:
+    def __init__(self, host, user, password):
+        self.host = host
+        self.user = user
+        self.password = password
+        self.connection = None
+
+    def connect(self):
+        if not self.password:
+            raise FlowError('请配置 ZOHO_MAIL_APP_PASSWORD')
+        try:
+            self.connection = imaplib.IMAP4_SSL(
+                self.host, 993, ssl_context=ssl.create_default_context(), timeout=15,
+            )
+            self.connection.login(self.user, self.password)
+        except imaplib.IMAP4.error:
+            raise FlowError('Zoho IMAP 认证或收件箱访问失败，请检查 IMAP 设置、主机和应用专用密码') from None
+        except OSError:
+            raise FlowError('无法连接 Zoho IMAP，请检查 IMAP 主机和 TCP 993 连通性') from None
+
+    def close(self):
+        if self.connection is not None:
+            try:
+                self.connection.logout()
+            except (imaplib.IMAP4.error, OSError):
+                pass
+
+    def next_uid(self):
+        # Read the current mailbox boundary just before clicking Continue with email.
+        try:
+            if self.connection.select('INBOX', readonly=True)[0] != 'OK':
+                raise FlowError('无法以只读模式打开 Zoho INBOX')
+            _, values = self.connection.response('UIDNEXT')
+        except (imaplib.IMAP4.error, OSError):
+            raise FlowError('无法打开 Zoho INBOX') from None
+        if not values or not values[0] or not values[0].isdigit():
+            raise FlowError('Zoho IMAP 未提供当前收件箱的 UIDNEXT')
+        return int(values[0])
+
+    def wait_for_code(self, start_uid, timeout, recipient):
+        deadline = time.monotonic() + timeout
+        seen = set()
+        while True:
+            try:
+                status, rows = self.connection.uid(
+                    'SEARCH', None, 'UID', f'{start_uid}:4294967295', 'HEADER', 'FROM', '"zap-hosting.com"',
+                )
+                if status != 'OK':
+                    raise FlowError('Zoho IMAP 无法搜索新邮件')
+                uids = sorted(map(int, (rows[0] or b'').split()) if rows else [], reverse=True)
+                for uid in uids:
+                    if uid < start_uid or uid in seen:
+                        continue
+                    status, parts = self.connection.uid('FETCH', str(uid).encode(), '(BODY.PEEK[])')
+                    if status != 'OK':
+                        raise FlowError('Zoho IMAP 无法读取验证码邮件')
+                    for part in parts:
+                        if isinstance(part, tuple) and isinstance(part[1], bytes):
+                            code = verification_code(part[1], recipient)
+                            if code:
+                                return code
+                    seen.add(uid)
+            except (imaplib.IMAP4.error, OSError):
+                raise FlowError('等待验证码期间 Zoho IMAP 连接中断') from None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FlowError('等待 Zoho 收件箱中的新 ZAP 验证码超时')
+            time.sleep(min(3, remaining))
+
+
+def matches_url(url, target):
+    current, expected = urlsplit(url), urlsplit(target)
+    return (current.scheme, current.netloc, current.path.rstrip('/')) == (
+        expected.scheme, expected.netloc, expected.path.rstrip('/'),
+    )
+
+
+def valid_legacy_url(url):
+    parsed = urlsplit(url)
+    return (parsed.scheme == 'https' and parsed.netloc == LEGACY_HOST
+            and LEGACY_PATH.fullmatch(parsed.path) and not parsed.query and not parsed.fragment)
+
+
+class ZapX:
+    def __init__(self, page, target):
+        if not valid_legacy_url(target):
+            raise FlowError('ZAP_VPS_URL 必须是 Legacy Panel 的 VPS overview 链接')
+        self.page = page
+        self.target = target
+
+    def service_nav(self):
+        name = re.compile(r'^(?:My )?services$', re.I)
+        return self.page.get_by_role('link', name=name).or_(
+            self.page.get_by_role('button', name=name),
+        ).or_(self.page.get_by_role('tab', name=name)).filter(visible=True)
+
+    @staticmethod
+    def legacy_controls(scope):
+        name = re.compile(r'^Open in Legacy Panel$', re.I)
+        return scope.get_by_role('link', name=name).or_(
+            scope.get_by_role('button', name=name),
+        ).filter(visible=True)
+
+    async def has_session(self):
+        await self.page.goto(DASHBOARD_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        ready = self.service_nav().or_(self.legacy_controls(self.page)).or_(self.page.locator(EMAIL_INPUT))
+        await ready.first.wait_for(timeout=TIMEOUT_MS)
+        return matches_url(self.page.url, DASHBOARD_URL) and not await self.page.locator(EMAIL_INPUT).count()
+
+    async def accept_cookies(self):
+        button = self.page.get_by_role('button', name='Accept all', exact=True)
+        if await button.first.is_visible():
+            await button.first.click(timeout=5000)
+
+    async def login(self, email, mailbox, timeout):
+        if not matches_url(self.page.url, LOGIN_URL):
+            await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        form = self.page.locator(EMAIL_INPUT).first
+        await form.wait_for(timeout=TIMEOUT_MS)
+        if not matches_url(self.page.url, LOGIN_URL):
+            raise FlowError('ZapX 登录页跳转到了意外地址')
+        await self.accept_cookies()
+        await form.fill(email)
+        start_uid = await asyncio.to_thread(mailbox.next_uid)
+        await self.page.get_by_role('button', name='Continue with email', exact=True).click()
+
+        fields = self.page.locator(OTP_INPUT)
+        await fields.first.wait_for(timeout=TIMEOUT_MS)
+        code = await asyncio.to_thread(mailbox.wait_for_code, start_uid, timeout, email)
+        if not re.fullmatch(r'https://zap-hosting\.com/en/login(?:/[^?#]*)?(?:[?#].*)?', self.page.url):
+            raise FlowError('ZapX 验证码页面地址已变化')
+        count = await fields.count()
+        if count == 6:
+            for field, digit in zip(await fields.all(), code):
+                # Some widgets update state on key events and advance focus themselves.
+                await field.press_sequentially(digit)
+        elif count == 1:
+            await fields.first.press_sequentially(code)
+        else:
+            raise FlowError('无法识别 ZapX 的验证码输入框')
+
+        submit = self.page.get_by_role('button', name=re.compile(
+            r'^(?:Verify(?: code| email| and (?:log in|continue))?|Confirm(?: code)?|Continue|Log in|Sign in)$', re.I,
+        )).filter(visible=True).first
+        if await submit.is_visible() and await submit.is_enabled():
+            await submit.click()
+        await self.page.wait_for_url(lambda url: matches_url(url, DASHBOARD_URL), timeout=TIMEOUT_MS)
+
+    async def select_legacy_control(self, controls, service_name):
+        entries = []
+        for control in await controls.all():
+            href = await control.get_attribute('href')
+            url = urljoin(self.page.url, href) if href else ''
+            entries.append((control, url))
+        direct = [control for control, url in entries if matches_url(url, self.target)]
+        if len(direct) == 1:
+            return direct[0]
+        if service_name:
+            title = self.page.get_by_text(service_name, exact=True).filter(visible=True)
+            if await title.count() != 1:
+                raise FlowError('找不到唯一的 ZAP_SERVICE_NAME 服务卡片')
+            card = title.locator("xpath=ancestor::*[self::article or self::li or @role='listitem' "
+                                 "or @data-service-id or @data-slot='card' or @data-testid='service-card'][1]")
+            if not await card.count():
+                # Identify the card by its repeated sibling layout, without searching the shared grid.
+                depth = await title.evaluate('''(el) => {
+                    let depth = 0;
+                    for (let node = el.parentElement; node && node !== document.body; node = node.parentElement) {
+                        depth += 1;
+                        if (node.tagName === 'DIV' && node.className && [...node.parentElement.children].some(
+                            sibling => sibling !== node && sibling.tagName === node.tagName
+                                && sibling.className === node.className && sibling.getClientRects().length
+                        )) return depth;
+                    }
+                    return 0;
+                }''')
+                if depth:
+                    card = title.locator('xpath=' + '/'.join(['..'] * depth))
+            if await card.count():
+                candidates = self.legacy_controls(card)
+                if await candidates.count() == 1:
+                    control = candidates.first
+                    href = await control.get_attribute('href')
+                    if href and self.is_other_vps(urljoin(self.page.url, href)):
+                        raise FlowError('指定服务卡片的入口指向其他 VPS')
+                    return control
+            raise FlowError('指定服务卡片中找不到唯一的 Open in Legacy Panel')
+
+        if len(entries) == 1:
+            control, url = entries[0]
+            if self.is_other_vps(url):
+                raise FlowError('旧面板入口指向其他 VPS')
+            return control
+        raise FlowError('有多个旧面板入口，请将目标 VPS 卡片名称设置为 ZAP_SERVICE_NAME')
+
+    def is_other_vps(self, url):
+        parsed = urlsplit(url)
+        return (parsed.netloc == LEGACY_HOST and LEGACY_PATH.fullmatch(parsed.path)
+                and not matches_url(url, self.target))
+
+    async def open_legacy(self, service_name=''):
+        await self.accept_cookies()
+        controls = self.legacy_controls(self.page)
+        nav = self.service_nav()
+        await controls.or_(nav).first.wait_for(timeout=TIMEOUT_MS)
+        if not await controls.count() and await nav.count():
+            await nav.first.click()
+        await controls.first.wait_for(timeout=TIMEOUT_MS)
+        control = await self.select_legacy_control(controls, service_name)
+
+        context = self.page.context
+        others = set(context.pages) - {self.page}
+        responses = []
+
+        def record(response):
+            if response.request.is_navigation_request() and matches_url(response.url, self.target):
+                responses.append(response)
+
+        context.on('response', record)
+        try:
+            await control.click()
+            deadline = time.monotonic() + TIMEOUT_MS / 1000
+            while time.monotonic() < deadline:
+                for page in context.pages:
+                    if page in others:
+                        continue
+                    if matches_url(page.url, self.target):
+                        await page.wait_for_load_state('domcontentloaded', timeout=TIMEOUT_MS)
+                        if not matches_url(page.url, self.target):
+                            continue
+                        response = responses[-1] if responses else None
+                        await self.check_vps(page, response, '打开')
+                        self.page = page
+                        return
+                    if self.is_other_vps(page.url):
+                        raise FlowError('旧面板打开了其他 VPS，请确认 ZAP_SERVICE_NAME')
+                await asyncio.sleep(0.25)
+            raise FlowError('Open in Legacy Panel 未跳转到指定 VPS overview')
+        finally:
+            context.remove_listener('response', record)
+
+    async def check_vps(self, page, response, action):
+        if response is not None and response.status >= 400:
+            raise FlowError(f'{action}后的 VPS 页面返回 HTTP {response.status}')
+        if not matches_url(page.url, self.target):
+            raise FlowError(f'{action}后浏览器未停留在指定 VPS 页面')
+        title = (await page.title()).lower()
+        error_heading = page.get_by_role('heading', name=re.compile(
+            r'^(?:Log in|Sign in|Access denied|Forbidden|Service unavailable)$', re.I,
+        )).first
+        if (any(text in title for text in ('just a moment', 'access denied', 'attention required'))
+                or await error_heading.is_visible()):
+            raise FlowError(f'{action}后旧面板显示验证或拒绝页面')
+
+    async def refresh(self, stay_duration):
+        await asyncio.sleep(stay_duration)
+        response = await self.page.reload(wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        await self.check_vps(self.page, response, '刷新')
