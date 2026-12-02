@@ -49,6 +49,14 @@ playwright install chromium
 
 用 `.env.example` 配置环境变量，再运行 `python zap-renew.py`。Bash 下可用 `set -a; source .env; set +a` 导入配置。青龙面板可以在「环境变量」中添加同名配置。设置 `ZAP_HEADLESS=0` 可在有桌面的环境中查看浏览器操作。脚本会在 `sessions/` 存储本地登录会话供下次使用。
 
+如果 GitHub Actions 日志显示 ZAP 登录需要人机验证，可在桌面环境运行交互模式。这个模式使用环境中的 `ZAP_ACCOUNT` 和 `ZAP_VPS_URL`。
+
+```bash
+python zap-renew.py --interactive-login
+```
+
+在打开的 Chromium 窗口，用当前 ZAP 邮箱完成官方登录、邮件验证码和页面要求的验证。脚本进入 Dashboard 后会自动打开指定 VPS 的 Legacy Panel 页面并刷新。本地会话有效期间，后续运行可以复用。
+
 旧配置名 `ACCOUNTS_ZAP` 和 `ACCOUNTS` 仍可用，优先级低于 `ZAP_ACCOUNT`。如需处理多账号，验证码应进入对应的收件箱。各账号使用不同的邮箱凭据或目标 VPS 时分别运行脚本。
 
 运行 `python -m unittest discover -s tests -v` 可以使用本地夹具验证新验证码、旧面板跳转和页面刷新。

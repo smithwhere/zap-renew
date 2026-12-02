@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from email.message import EmailMessage
 from unittest.mock import Mock, patch
@@ -184,6 +185,28 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         mailbox.next_uid.return_value = 41
         mailbox.wait_for_code.return_value = '012345'
         await self.flow.login('customer@example.test', mailbox, 15)
+        self.assertEqual(self.page.url, DASHBOARD)
+
+    async def test_interactive_sign_in_waits_for_browser_user(self):
+        async def dispatch(route):
+            body = """<input type="email" aria-label="Email address">
+                <button onclick="location.href='/en/dashboard'">Complete sign-in</button>"""
+            if route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        sign_in = asyncio.create_task(self.flow.wait_for_interactive_login())
+        try:
+            form = self.page.get_by_role('textbox', name='Email address')
+            await form.wait_for(timeout=3000)
+            self.assertEqual(await form.input_value(), '')
+            self.assertFalse(sign_in.done())
+            await self.page.get_by_role('button', name='Complete sign-in').click()
+            await asyncio.wait_for(sign_in, 3)
+        finally:
+            if not sign_in.done():
+                sign_in.cancel()
         self.assertEqual(self.page.url, DASHBOARD)
 
     async def test_chooses_matching_link_and_rejects_error_response(self):

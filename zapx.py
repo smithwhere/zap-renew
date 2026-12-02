@@ -27,6 +27,7 @@ OTP_INPUT = ('input[autocomplete=one-time-code]:visible, input[inputmode=numeric
              'input[name="code"]:visible, input[aria-label*="code" i]:visible, '
              'input[placeholder*="code" i]:visible')
 TIMEOUT_MS = 30000
+INTERACTIVE_LOGIN_TIMEOUT_MS = 300000
 
 
 LOGIN_ERROR_PATTERNS = (
@@ -222,6 +223,15 @@ class ZapX:
         ready = self.service_nav().or_(self.legacy_controls(self.page)).or_(self.page.locator(EMAIL_INPUT))
         await ready.first.wait_for(timeout=TIMEOUT_MS)
         return matches_url(self.page.url, DASHBOARD_URL) and not await self.page.locator(EMAIL_INPUT).count()
+
+    async def wait_for_interactive_login(self):
+        await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        try:
+            await self.page.wait_for_url(
+                lambda url: matches_url(url, DASHBOARD_URL), timeout=INTERACTIVE_LOGIN_TIMEOUT_MS,
+            )
+        except BrowserTimeout:
+            raise FlowError('等待在本地浏览器完成 ZapX 登录超时') from None
 
     async def accept_cookies(self):
         button = self.page.get_by_role('button', name='Accept all', exact=True)
