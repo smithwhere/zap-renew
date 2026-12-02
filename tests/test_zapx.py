@@ -1,0 +1,181 @@
+import unittest
+from email.message import EmailMessage
+from unittest.mock import Mock
+
+from playwright.async_api import async_playwright
+
+from zapx import FlowError, ZohoMailbox, ZapX
+
+
+LOGIN = 'https://zap-hosting.com/en/login'
+DASHBOARD = 'https://zap-hosting.com/en/dashboard'
+SERVICES = 'https://zap-hosting.com/en/services'
+TARGET = 'https://legacy.zap-hosting.com/en/customer/vserver/show/123456/overview/'
+WRONG = TARGET.replace('123456', '987654')
+
+
+def mail(sender, body, subject='Your ZapX sign-in code', html=False, recipient='customer@example.test'):
+    message = EmailMessage()
+    message['From'] = sender
+    message['To'] = recipient
+    message['Subject'] = subject
+    message.set_content(body, subtype='html' if html else 'plain')
+    return message.as_bytes()
+
+
+class MailboxTests(unittest.TestCase):
+    def test_reads_only_new_zap_code_and_leaves_mail_unread(self):
+        mailbox = ZohoMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
+        mailbox.connection = connection = Mock()
+        connection.select.return_value = ('OK', [b'43'])
+        connection.response.return_value = ('UIDNEXT', [b'41'])
+        messages = {
+            b'40': mail('auth@zap-hosting.com', '000000'),
+            b'41': mail('Zap <auth@spoof.example>', '111111'),
+            b'42': mail('billing@zap-hosting.com', 'Invoice 222222', 'Invoice ready'),
+            b'43': mail('auth@notify.zap-hosting.com', '<p>Your code:</p><strong>012345</strong>', html=True),
+            b'44': mail('auth@zap-hosting.com', '555555', recipient='other@example.test'),
+        }
+        fetched = []
+
+        def uid(action, *args):
+            if action == 'SEARCH':
+                self.assertEqual(args[1:3], ('UID', '41:4294967295'))
+                return 'OK', [b'40 41 42 43 44']
+            self.assertEqual(args[1], '(BODY.PEEK[])')
+            fetched.append(args[0])
+            return 'OK', [(b'header', messages[args[0]])]
+
+        connection.uid.side_effect = uid
+        self.assertEqual(mailbox.wait_for_code(mailbox.next_uid(), 1, 'customer@example.test'), '012345')
+        connection.select.assert_called_once_with('INBOX', readonly=True)
+        self.assertNotIn(b'40', fetched)
+
+    def test_rejects_conflicting_codes_and_reports_timeout_without_message_content(self):
+        mailbox = ZohoMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
+        mailbox.connection = connection = Mock()
+        connection.uid.side_effect = [('OK', [b'41']), ('OK', [(b'header', mail(
+            'auth@zap-hosting.com', 'Code: 012345 or 654321',
+        ))])]
+        with self.assertRaisesRegex(FlowError, '等待 Zoho'):
+            mailbox.wait_for_code(41, 0, 'customer@example.test')
+
+
+class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.playwright = await async_playwright().start()
+        self.addAsyncCleanup(self.playwright.stop)
+        self.browser = await self.playwright.chromium.launch()
+        self.addAsyncCleanup(self.browser.close)
+        self.context = await self.browser.new_context()
+        self.page = await self.context.new_page()
+        self.flow = ZapX(self.page, TARGET)
+
+    async def test_email_code_then_named_legacy_popup_and_refresh(self):
+        visited = []
+
+        async def dispatch(route):
+            url = route.request.url
+            visited.append(url)
+            if url == LOGIN:
+                body = """
+                  <input type="email" aria-label="Email address">
+                  <button onclick="document.querySelector('#otp').hidden = false">Continue with email</button>
+                  <div id="otp" hidden>
+                    <input maxlength="1" inputmode="numeric"><input maxlength="1" inputmode="numeric">
+                    <input maxlength="1" inputmode="numeric"><input maxlength="1" inputmode="numeric">
+                    <input maxlength="1" inputmode="numeric"><input maxlength="1" inputmode="numeric">
+                    <button onclick="if ([...document.querySelectorAll('#otp input')].map(x => x.value).join('') === '012345') location.href='/en/dashboard'">Verify code</button>
+                  </div>
+                """
+            elif url == DASHBOARD:
+                body = "<a href='/en/services'>My services</a>"
+            elif url == SERVICES:
+                body = f"""
+                  <article><h3>Wrong server</h3><button onclick="window.open('{WRONG}')">Open in Legacy Panel</button></article>
+                  <article><h3>Right server</h3><button onclick="window.open('/migrate')">Migrate to ZapX</button><button onclick="window.open('{TARGET}')">Open in Legacy Panel</button></article>
+                """
+            else:
+                body = '<h1>VPS overview</h1>'
+            await route.fulfill(content_type='text/html', body='<title>Panel</title>' + body)
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(LOGIN)
+        mailbox = Mock()
+        mailbox.next_uid.return_value = 41
+        mailbox.wait_for_code.return_value = '012345'
+        await self.flow.login('customer@example.test', mailbox, 15)
+        mailbox.wait_for_code.assert_called_once_with(41, 15, 'customer@example.test')
+        await self.flow.open_legacy('Right server')
+        await self.flow.refresh(0)
+        self.assertEqual(self.flow.page.url, TARGET)
+        self.assertEqual(visited.count(TARGET), 2)
+        self.assertNotIn(WRONG, visited)
+        self.assertNotIn('https://zap-hosting.com/migrate', visited)
+
+    async def test_single_field_can_submit_without_a_verify_button(self):
+        async def dispatch(route):
+            body = """<input type="email" aria-label="Email address">
+                <button onclick="location.href='/en/login/verify'">Continue with email</button>"""
+            if route.request.url.endswith('/verify'):
+                body = """<input autocomplete="one-time-code"
+                  oninput="if (this.value === '012345') location.href='/en/dashboard'">"""
+            elif route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        mailbox = Mock()
+        mailbox.next_uid.return_value = 41
+        mailbox.wait_for_code.return_value = '012345'
+        await self.flow.login('customer@example.test', mailbox, 15)
+        self.assertEqual(self.page.url, DASHBOARD)
+
+    async def test_chooses_matching_link_and_rejects_error_response(self):
+        async def dispatch(route):
+            if route.request.url == DASHBOARD:
+                await route.fulfill(content_type='text/html', body=f"""
+                   <a href='{WRONG}'>Open in Legacy Panel</a>
+                   <a href='{TARGET}'>Open in Legacy Panel</a>
+                """)
+            elif route.request.url == TARGET:
+                await route.fulfill(status=403, content_type='text/html', body='Access denied')
+            else:
+                self.fail('Opened the wrong service')
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(DASHBOARD)
+        with self.assertRaisesRegex(FlowError, '403'):
+            await self.flow.open_legacy()
+
+    async def test_service_name_never_uses_a_siblings_legacy_link(self):
+        async def dispatch(route):
+            self.assertEqual(route.request.url, DASHBOARD)
+            await route.fulfill(content_type='text/html', body=f"""
+                <div class='tiles'>
+                  <div class='tile'><h3>Right server</h3><button>Migrate to ZapX</button></div>
+                  <div class='tile'><h3>Wrong server</h3><a href='{WRONG}'>Open in Legacy Panel</a></div>
+                </div>
+            """)
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(DASHBOARD)
+        with self.assertRaisesRegex(FlowError, '指定服务卡片'):
+            await self.flow.open_legacy('Right server')
+        with self.assertRaisesRegex(FlowError, '指向其他 VPS'):
+            await self.flow.open_legacy()
+
+    async def test_refresh_must_remain_on_target(self):
+        async def dispatch(route):
+            if route.request.url == TARGET:
+                await route.fulfill(status=302, headers={'Location': LOGIN})
+            else:
+                await route.fulfill(content_type='text/html', body='<h1>Log in</h1>')
+
+        await self.context.route('**/*', dispatch)
+        with self.assertRaisesRegex(FlowError, '刷新'):
+            await self.flow.refresh(0)
+
+
+if __name__ == '__main__':
+    unittest.main()
