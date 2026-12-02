@@ -250,8 +250,11 @@ class ZapX:
         except BrowserTimeout:
             raise FlowError('等待在本地浏览器完成 ZapX 登录超时') from None
 
+    def cookie_consent_button(self):
+        return self.page.get_by_role('button', name=re.compile(r'^Accept all$', re.I)).first
+
     async def accept_cookies(self, *, wait_for_banner=False):
-        button = self.page.get_by_role('button', name=re.compile(r'^Accept all$', re.I)).first
+        button = self.cookie_consent_button()
         if wait_for_banner:
             try:
                 await button.wait_for(timeout=3000)
@@ -306,11 +309,15 @@ class ZapX:
             await form.wait_for(timeout=TIMEOUT_MS)
             if not matches_url(self.page.url, LOGIN_URL):
                 raise FlowError('ZapX 登录页跳转到了意外地址')
-            await self.accept_cookies()
-            await form.fill(email)
-            start_uid = await asyncio.to_thread(mailbox.next_uid)
-            phase = '发送邮箱验证码'
-            await self.page.get_by_role('button', name='Continue with email', exact=True).click()
+            consent = self.cookie_consent_button()
+            await self.page.add_locator_handler(consent, self.accept_cookies, times=1)
+            try:
+                await form.fill(email)
+                start_uid = await asyncio.to_thread(mailbox.next_uid)
+                phase = '发送邮箱验证码'
+                await self.page.get_by_role('button', name='Continue with email', exact=True).click()
+            finally:
+                await self.page.remove_locator_handler(consent)
 
             phase = '邮箱验证码输入框'
             fields = self.page.locator(OTP_INPUT)

@@ -202,6 +202,33 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.flow.login('customer@example.test', mailbox, 15)
         self.assertEqual(self.page.url, DASHBOARD)
 
+    async def test_late_cookie_banner_does_not_block_email_submission(self):
+        async def dispatch(route):
+            if route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            else:
+                body = """
+                    <input type="email" oninput="document.querySelector('#consent').hidden = false">
+                    <button onclick="document.querySelector('#otp').hidden = false">Continue with email</button>
+                    <div id="consent" hidden style="position: fixed; inset: 0; z-index: 10; background: white">
+                        <button onclick="this.parentElement.remove()">Accept all</button>
+                    </div>
+                    <div id="otp" hidden>
+                        <input autocomplete="one-time-code"
+                               oninput="if (this.value === '012345') location.href='/en/dashboard'">
+                    </div>
+                """
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        self.page.set_default_timeout(2000)
+        mailbox = Mock()
+        mailbox.next_uid.return_value = 41
+        mailbox.wait_for_code.return_value = '012345'
+        await self.flow.login('customer@example.test', mailbox, 15)
+        mailbox.wait_for_code.assert_called_once_with(41, 15, 'customer@example.test')
+        self.assertEqual(self.page.url, DASHBOARD)
+
     async def test_interactive_sign_in_waits_for_browser_user(self):
         async def dispatch(route):
             body = """<input type="email" aria-label="Email address">
