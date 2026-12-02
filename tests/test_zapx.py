@@ -1,10 +1,10 @@
 import unittest
 from email.message import EmailMessage
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from playwright.async_api import async_playwright
 
-from zapx import FlowError, ZohoMailbox, ZapX
+from zapx import FlowError, ImapMailbox, ZapX, mailbox_for
 
 
 LOGIN = 'https://zap-hosting.com/en/login'
@@ -24,8 +24,42 @@ def mail(sender, body, subject='Your ZapX sign-in code', html=False, recipient='
 
 
 class MailboxTests(unittest.TestCase):
+    def test_qq_account_uses_qq_imap_even_with_existing_zoho_secrets(self):
+        mailbox = mailbox_for('123456@QQ.COM', {
+            'QQ_MAIL_AUTH_CODE': 'qq-code',
+            'ZOHO_MAIL_USER': 'old@example.test',
+            'ZOHO_MAIL_APP_PASSWORD': 'zoho-password',
+        })
+        with patch('zapx.imaplib.IMAP4_SSL') as connect:
+            connect.return_value.capabilities = ('IMAP4REV1', 'ID')
+            mailbox.connect()
+        self.assertEqual(connect.call_args.args, ('imap.qq.com', 993))
+        connect.return_value.login.assert_called_once_with('123456@QQ.COM', 'qq-code')
+        connect.return_value.xatom.assert_called_once_with('ID', '("name" "zap-renew")')
+
+    def test_qq_account_without_authorization_code_does_not_use_zoho_password(self):
+        mailbox = mailbox_for('123456@qq.com', {'ZOHO_MAIL_APP_PASSWORD': 'other-secret'})
+        with patch('zapx.imaplib.IMAP4_SSL') as connect:
+            with self.assertRaisesRegex(FlowError, 'QQ_MAIL_AUTH_CODE'):
+                mailbox.connect()
+        connect.assert_not_called()
+
+    def test_zoho_account_retains_its_separate_receiving_address(self):
+        mailbox = mailbox_for('zap@example.test', {
+            'ZOHO_MAIL_USER': 'inbox@example.test',
+            'ZOHO_MAIL_APP_PASSWORD': 'zoho-password',
+            'ZOHO_MAIL_HOST': 'imap.zoho.com',
+            'QQ_MAIL_AUTH_CODE': 'other-secret',
+        })
+        with patch('zapx.imaplib.IMAP4_SSL') as connect:
+            connect.return_value.capabilities = ('IMAP4REV1',)
+            mailbox.connect()
+        self.assertEqual(connect.call_args.args, ('imap.zoho.com', 993))
+        connect.return_value.login.assert_called_once_with('inbox@example.test', 'zoho-password')
+        connect.return_value.xatom.assert_not_called()
+
     def test_reads_only_new_zap_code_and_leaves_mail_unread(self):
-        mailbox = ZohoMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
+        mailbox = ImapMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
         mailbox.connection = connection = Mock()
         connection.select.return_value = ('OK', [b'43'])
         connection.response.return_value = ('UIDNEXT', [b'41'])
@@ -52,7 +86,7 @@ class MailboxTests(unittest.TestCase):
         self.assertNotIn(b'40', fetched)
 
     def test_rejects_conflicting_codes_and_reports_timeout_without_message_content(self):
-        mailbox = ZohoMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
+        mailbox = ImapMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
         mailbox.connection = connection = Mock()
         connection.uid.side_effect = [('OK', [b'41']), ('OK', [(b'header', mail(
             'auth@zap-hosting.com', 'Code: 012345 or 654321',

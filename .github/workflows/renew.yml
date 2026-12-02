@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 20
     env:
       ZAP_ACCOUNT: ${{ secrets.ZAP_ACCOUNT || secrets.ACCOUNTS_ZAP || secrets.ACCOUNTS }}
+      QQ_MAIL_AUTH_CODE: ${{ secrets.QQ_MAIL_AUTH_CODE }}
       ZOHO_MAIL_APP_PASSWORD: ${{ secrets.ZOHO_MAIL_APP_PASSWORD }}
       ZOHO_MAIL_USER: ${{ secrets.ZOHO_MAIL_USER }}
       ZOHO_MAIL_HOST: ${{ vars.ZOHO_MAIL_HOST || 'imappro.zoho.com' }}
@@ -47,8 +48,12 @@ jobs:
         if: steps.schedule_check.outputs.should_run == 'true'
         shell: bash
         run: |
-          if [ -z "$ZAP_ACCOUNT" ] || [ -z "$ZOHO_MAIL_APP_PASSWORD" ]; then
-            echo '请在 Repository secrets 中配置 ZAP_ACCOUNT 和 ZOHO_MAIL_APP_PASSWORD'
+          if [ -z "$ZAP_ACCOUNT" ]; then
+            echo '请在 Repository secrets 中配置 ZAP_ACCOUNT'
+            exit 1
+          fi
+          if [ -z "$QQ_MAIL_AUTH_CODE" ] && [ -z "$ZOHO_MAIL_APP_PASSWORD" ]; then
+            echo '请配置 QQ_MAIL_AUTH_CODE 或 ZOHO_MAIL_APP_PASSWORD'
             exit 1
           fi
           if [ -z "$SMTP_USERNAME" ] || [ -z "$SMTP_PASSWORD" ] || [ -z "$SMTP_TO" ]; then

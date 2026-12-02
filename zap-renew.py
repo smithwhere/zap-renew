@@ -20,7 +20,7 @@ from playwright.async_api import Error as BrowserError
 from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 
-from zapx import FlowError, ZapX, ZohoMailbox, valid_legacy_url
+from zapx import FlowError, ZapX, mailbox_for, valid_legacy_url
 
 
 SESSION_DIR = Path(__file__).parent / 'sessions'
@@ -136,7 +136,7 @@ async def run_account(browser, email, target, mailbox, stay_duration, otp_timeou
         if state is not None and await flow.has_session():
             Logger.log('登录', '已复用本地 ZapX 会话', 'OK')
         else:
-            Logger.log('登录', '使用 Zoho 收件箱接收 ZapX 验证码', 'WAIT')
+            Logger.log('登录', f'使用 {mailbox.provider} 收件箱接收 ZapX 验证码', 'WAIT')
             try:
                 await asyncio.to_thread(mailbox.connect)
                 await flow.login(email, mailbox, otp_timeout)
@@ -165,10 +165,6 @@ async def main():
     if not accounts or not valid_legacy_url(target):
         Logger.log('配置', '请设置 ZAP_ACCOUNT 和有效的 ZAP_VPS_URL', 'ERROR')
         return False
-    host = os.environ.get('ZOHO_MAIL_HOST') or 'imappro.zoho.com'
-    if host not in ('imap.zoho.com', 'imappro.zoho.com'):
-        Logger.log('配置', 'ZOHO_MAIL_HOST 应为 Zoho Mail 美国数据中心的官方 IMAP 主机', 'ERROR')
-        return False
     try:
         proxy = browser_proxy(os.environ.get('ZAP_PROXY_URL', '').strip())
         stay_duration = int(os.environ.get('STAY_DURATION', '10'))
@@ -192,11 +188,8 @@ async def main():
             try:
                 for index, email in enumerate(accounts, 1):
                     Logger.log('账号', f'处理账号 {index}/{len(accounts)}')
-                    mailbox = ZohoMailbox(
-                        host, os.environ.get('ZOHO_MAIL_USER') or email,
-                        os.environ.get('ZOHO_MAIL_APP_PASSWORD', ''),
-                    )
                     try:
+                        mailbox = mailbox_for(email, os.environ)
                         await run_account(browser, email, target, mailbox, stay_duration, otp_timeout)
                     except FlowError as error:
                         Logger.log('结果', str(error), 'ERROR')

@@ -1,4 +1,4 @@
-"""ZapX's public sign-in UI and read-only Zoho verification mail."""
+"""ZapX's public sign-in UI and read-only IMAP verification mail."""
 import asyncio
 import imaplib
 import re
@@ -82,25 +82,29 @@ def verification_code(raw, recipient):
     return codes.pop() if len(codes) == 1 else None
 
 
-class ZohoMailbox:
-    def __init__(self, host, user, password):
+class ImapMailbox:
+    def __init__(self, host, user, password, *, provider='Zoho', credential='ZOHO_MAIL_APP_PASSWORD'):
         self.host = host
         self.user = user
         self.password = password
+        self.provider = provider
+        self.credential = credential
         self.connection = None
 
     def connect(self):
         if not self.password:
-            raise FlowError('请配置 ZOHO_MAIL_APP_PASSWORD')
+            raise FlowError(f'请配置 {self.credential}')
         try:
             self.connection = imaplib.IMAP4_SSL(
                 self.host, 993, ssl_context=ssl.create_default_context(), timeout=15,
             )
             self.connection.login(self.user, self.password)
+            if self.host == 'imap.qq.com' and 'ID' in self.connection.capabilities:
+                self.connection.xatom('ID', '("name" "zap-renew")')
         except imaplib.IMAP4.error:
-            raise FlowError('Zoho IMAP 认证或收件箱访问失败，请检查 IMAP 设置、主机和应用专用密码') from None
+            raise FlowError(f'{self.provider} IMAP 认证失败，请检查 IMAP 设置和 {self.credential}') from None
         except OSError:
-            raise FlowError('无法连接 Zoho IMAP，请检查 IMAP 主机和 TCP 993 连通性') from None
+            raise FlowError(f'无法连接 {self.provider} IMAP，请检查 TCP 993 连通性') from None
 
     def close(self):
         if self.connection is not None:
@@ -113,12 +117,12 @@ class ZohoMailbox:
         # Read the current mailbox boundary just before clicking Continue with email.
         try:
             if self.connection.select('INBOX', readonly=True)[0] != 'OK':
-                raise FlowError('无法以只读模式打开 Zoho INBOX')
+                raise FlowError(f'无法以只读模式打开 {self.provider} INBOX')
             _, values = self.connection.response('UIDNEXT')
         except (imaplib.IMAP4.error, OSError):
-            raise FlowError('无法打开 Zoho INBOX') from None
+            raise FlowError(f'无法打开 {self.provider} INBOX，请检查 IMAP 服务状态') from None
         if not values or not values[0] or not values[0].isdigit():
-            raise FlowError('Zoho IMAP 未提供当前收件箱的 UIDNEXT')
+            raise FlowError(f'{self.provider} IMAP 未提供当前收件箱的 UIDNEXT')
         return int(values[0])
 
     def wait_for_code(self, start_uid, timeout, recipient):
@@ -130,14 +134,14 @@ class ZohoMailbox:
                     'SEARCH', None, 'UID', f'{start_uid}:4294967295', 'HEADER', 'FROM', '"zap-hosting.com"',
                 )
                 if status != 'OK':
-                    raise FlowError('Zoho IMAP 无法搜索新邮件')
+                    raise FlowError(f'{self.provider} IMAP 无法搜索新邮件')
                 uids = sorted(map(int, (rows[0] or b'').split()) if rows else [], reverse=True)
                 for uid in uids:
                     if uid < start_uid or uid in seen:
                         continue
                     status, parts = self.connection.uid('FETCH', str(uid).encode(), '(BODY.PEEK[])')
                     if status != 'OK':
-                        raise FlowError('Zoho IMAP 无法读取验证码邮件')
+                        raise FlowError(f'{self.provider} IMAP 无法读取验证码邮件')
                     for part in parts:
                         if isinstance(part, tuple) and isinstance(part[1], bytes):
                             code = verification_code(part[1], recipient)
@@ -145,11 +149,26 @@ class ZohoMailbox:
                                 return code
                     seen.add(uid)
             except (imaplib.IMAP4.error, OSError):
-                raise FlowError('等待验证码期间 Zoho IMAP 连接中断') from None
+                raise FlowError(f'等待验证码期间 {self.provider} IMAP 连接中断') from None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise FlowError('等待 Zoho 收件箱中的新 ZAP 验证码超时')
+                raise FlowError(f'等待 {self.provider} 收件箱中的新 ZAP 验证码超时')
             time.sleep(min(3, remaining))
+
+
+def mailbox_for(email, config):
+    if email.rpartition('@')[2].casefold() == 'qq.com':
+        return ImapMailbox(
+            'imap.qq.com', email, ''.join(config.get('QQ_MAIL_AUTH_CODE', '').split()),
+            provider='QQ 邮箱', credential='QQ_MAIL_AUTH_CODE',
+        )
+
+    host = config.get('ZOHO_MAIL_HOST') or 'imappro.zoho.com'
+    if host not in ('imap.zoho.com', 'imappro.zoho.com'):
+        raise FlowError('ZOHO_MAIL_HOST 应为 Zoho Mail 美国数据中心的官方 IMAP 主机')
+    return ImapMailbox(
+        host, config.get('ZOHO_MAIL_USER') or email, config.get('ZOHO_MAIL_APP_PASSWORD', ''),
+    )
 
 
 def matches_url(url, target):
