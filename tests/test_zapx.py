@@ -1,4 +1,5 @@
 import asyncio
+import imaplib
 import unittest
 from email.message import EmailMessage
 from unittest.mock import AsyncMock, Mock, patch
@@ -98,6 +99,24 @@ class MailboxTests(unittest.TestCase):
         ))])]
         with self.assertRaisesRegex(FlowError, '等待 Zoho'):
             mailbox.wait_for_code(41, 0, 'customer@example.test')
+
+    def test_reconnects_after_connection_abort_without_losing_uid_boundary(self):
+        mailbox = ImapMailbox('imap.qq.com', 'customer@example.test', 'app-password', provider='QQ')
+        original = Mock()
+        replacement = Mock()
+        mailbox.connection = original
+        original.uid.side_effect = imaplib.IMAP4.abort('closed')
+        replacement.select.return_value = ('OK', [b'2'])
+        replacement.uid.side_effect = [
+            ('OK', [b'40 41']),
+            ('OK', [(b'header', mail('auth@zap-hosting.com', '012345'))]),
+        ]
+        with patch.object(mailbox, 'connect', side_effect=lambda: setattr(mailbox, 'connection', replacement)) as connect:
+            self.assertEqual(mailbox.wait_for_code(41, 10, 'customer@example.test'), '012345')
+        connect.assert_called_once()
+        replacement.select.assert_called_once_with('INBOX', readonly=True)
+        self.assertEqual(replacement.uid.call_args_list[0].args[2:4], ('UID', '41:4294967295'))
+        self.assertEqual(replacement.uid.call_args_list[1].args[1], b'41')
 
 
 class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):

@@ -157,6 +157,7 @@ class ImapMailbox:
     def wait_for_code(self, start_uid, timeout, recipient):
         deadline = time.monotonic() + timeout
         seen = set()
+        reconnects = 0
         while True:
             try:
                 status, rows = self.connection.uid(
@@ -178,7 +179,17 @@ class ImapMailbox:
                                 return code
                     seen.add(uid)
             except (imaplib.IMAP4.error, OSError):
-                raise FlowError(f'等待验证码期间 {self.provider} IMAP 连接中断') from None
+                if reconnects >= 2 or time.monotonic() >= deadline:
+                    raise FlowError(f'等待验证码期间 {self.provider} IMAP 连接中断，重新连接失败') from None
+                reconnects += 1
+                self.close()
+                self.connect()
+                try:
+                    if self.connection.select('INBOX', readonly=True)[0] != 'OK':
+                        raise FlowError(f'无法以只读模式重新打开 {self.provider} INBOX')
+                except (imaplib.IMAP4.error, OSError):
+                    raise FlowError(f'无法重新打开 {self.provider} INBOX') from None
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise FlowError(f'等待 {self.provider} 收件箱中的新 ZAP 验证码超时')
