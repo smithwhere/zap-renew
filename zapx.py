@@ -13,6 +13,8 @@ from urllib.parse import urljoin, urlsplit
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import TimeoutError as BrowserTimeout
 
+from yes_captcha import solve_turnstile
+
 
 LOGIN_URL = 'https://zap-hosting.com/en/login'
 DASHBOARD_URL = 'https://zap-hosting.com/en/dashboard'
@@ -30,6 +32,55 @@ TIMEOUT_MS = 30000
 INTERACTIVE_LOGIN_TIMEOUT_MS = 300000
 LEGACY_FALLBACK_SECONDS = 8
 
+# Capture the widget's documented callbacks so the site can consume the result
+# through the same callback used for its own Turnstile widget.
+TURNSTILE_CAPTURE = r"""
+(() => {
+    if (location.origin !== 'https://zap-hosting.com' || !location.pathname.startsWith('/en/login')) return;
+    let widget = null;
+    let turnstile;
+    window.__zapChallenge = {
+        get parameters() {
+            return widget && {
+                sitekey: widget.sitekey,
+                action: widget.action || null,
+                data: widget.cData || null,
+                ready: widget.ready
+            };
+        },
+        complete(token) {
+            if (!widget || typeof widget.callback !== 'function') return false;
+            widget.callback(token);
+            return true;
+        }
+    };
+    Object.defineProperty(window, 'turnstile', {
+        configurable: true,
+        get() { return turnstile; },
+        set(value) {
+            turnstile = value;
+            if (!value || typeof value.render !== 'function' || value.__zapCaptured) return;
+            const render = value.render;
+            value.render = function(element, options) {
+                widget = {
+                    sitekey: options.sitekey,
+                    action: options.action,
+                    cData: options.cData,
+                    callback: options.callback,
+                    ready: false
+                };
+                const current = widget;
+                const wrapped = {...options, callback(token) {
+                    current.ready = true;
+                    return options.callback(token);
+                }, 'error-callback'() { return true; }};
+                return render.call(this, element, wrapped);
+            };
+            value.__zapCaptured = true;
+        }
+    });
+})();
+"""
 
 LOGIN_ERROR_PATTERNS = (
     ('站点提示需要或未通过人机验证', r'captcha|turnstile|security check|verify (?:that )?you(?: are|.re) human'),
@@ -287,7 +338,7 @@ class ZapX:
         if self.is_code_page() and await submit.is_visible() and await submit.is_enabled():
             await submit.click()
 
-    async def login(self, email, mailbox, timeout):
+    async def login(self, email, mailbox, timeout, *, solver_api_key=''):
         phase = '打开 ZapX 登录页'
         post_responses = []
 
@@ -300,7 +351,9 @@ class ZapX:
 
         self.page.on('response', record_response)
         try:
-            if not matches_url(self.page.url, LOGIN_URL):
+            if solver_api_key:
+                await self.page.add_init_script(TURNSTILE_CAPTURE)
+            if solver_api_key or not matches_url(self.page.url, LOGIN_URL):
                 response = await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
                 if response is not None and response.status >= 400:
                     raise FlowError(f'ZapX 登录页返回 HTTP {response.status}')
@@ -314,6 +367,23 @@ class ZapX:
             try:
                 await form.fill(email)
                 start_uid = await asyncio.to_thread(mailbox.next_uid)
+                if solver_api_key:
+                    phase = '读取 Turnstile 控件'
+                    await self.page.wait_for_function('window.__zapChallenge?.parameters?.sitekey', timeout=TIMEOUT_MS)
+                    parameters = await self.page.evaluate('window.__zapChallenge.parameters')
+                    if not parameters['ready']:
+                        phase = '等待 YesCaptcha 验证'
+                        solution = await solve_turnstile(
+                            solver_api_key, LOGIN_URL, parameters['sitekey'],
+                            action=parameters['action'], data=parameters['data'],
+                        )
+                        if not matches_url(self.page.url, LOGIN_URL):
+                            raise FlowError('ZAP 登录页跳转到了意外地址')
+                        applied = await self.page.evaluate(
+                            'token => window.__zapChallenge.complete(token)', solution['token'],
+                        )
+                        if not applied:
+                            raise FlowError('ZAP 登录页无法接收 Turnstile 验证结果')
                 phase = '发送邮箱验证码'
                 await self.page.get_by_role('button', name='Continue with email', exact=True).click()
             finally:

@@ -20,6 +20,7 @@
 | --- | --- |
 | `ZAP_ACCOUNT` | ZAP 登录使用的邮箱。兼容旧的 `邮箱:密码` 格式，旧密码字段会被忽略。多个邮箱用逗号分隔。 |
 | `QQ_MAIL_AUTH_CODE` | ZAP 登录使用 `@qq.com` 时填写该 QQ 邮箱的客户端授权码。 |
+| `YESCAPTCHA_API_KEY` | 可选。配置后使用 YesCaptcha 获取登录页 Turnstile 验证结果，成功任务按服务商价格计费。 |
 | `ZOHO_MAIL_APP_PASSWORD` | 使用 Zoho 收件时填写 Zoho IMAP 应用专用密码。 |
 | `ZOHO_MAIL_USER` | 可选。默认使用当前 ZAP 登录邮箱。Zoho 实际收信账号不同、使用别名或转发时填写完整 Zoho 邮箱。 |
 | `ZAP_PROXY_URL` | 可选。浏览器的 HTTP／HTTPS 代理或无需认证的 SOCKS5 代理。 |

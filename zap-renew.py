@@ -22,6 +22,7 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 
 from zapx import FlowError, ZapX, mailbox_for, valid_legacy_url
+from yes_captcha import YesCaptchaError
 
 
 SESSION_DIR = Path(__file__).parent / 'sessions'
@@ -165,9 +166,14 @@ async def run_account(browser, email, target, mailbox, stay_duration, otp_timeou
             Logger.log('登录', '已进入 Dashboard', 'OK')
         else:
             Logger.log('登录', f'使用 {mailbox.provider} 收件箱接收 ZapX 验证码', 'WAIT')
+            if os.environ.get('YESCAPTCHA_API_KEY', '').strip():
+                Logger.log('验证', '已启用 YesCaptcha Turnstile 处理', 'WAIT')
             try:
                 await asyncio.to_thread(mailbox.connect)
-                await flow.login(email, mailbox, otp_timeout)
+                await flow.login(
+                    email, mailbox, otp_timeout,
+                    solver_api_key=os.environ.get('YESCAPTCHA_API_KEY', '').strip(),
+                )
             finally:
                 await asyncio.to_thread(mailbox.close)
             Logger.log('登录', '已进入 Dashboard', 'OK')
@@ -233,7 +239,7 @@ async def main(*, interactive_login=False):
                             browser, email, target, mailbox, stay_duration, otp_timeout,
                             interactive_login=interactive_login,
                         )
-                    except FlowError as error:
+                    except (FlowError, YesCaptchaError) as error:
                         Logger.log('结果', str(error), 'ERROR')
                         results.append(False)
                     except BrowserTimeout:

@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from email.message import EmailMessage
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from playwright.async_api import async_playwright
 
@@ -183,6 +183,41 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(FlowError, '人机验证.*--interactive-login'):
             await asyncio.wait_for(self.flow.login('customer@example.test', mailbox, 15), 5)
         mailbox.wait_for_code.assert_not_called()
+
+    async def test_solver_supplies_token_via_site_callback_before_email_submission(self):
+        async def dispatch(route):
+            if route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            else:
+                body = """
+                    <input type="email">
+                    <div id="challenge"></div>
+                    <button onclick="if (window.token === 'solved-token')
+                        document.querySelector('#otp').hidden = false">Continue with email</button>
+                    <div id="otp" hidden><input autocomplete="one-time-code"
+                        oninput="if (this.value === '012345') location.href='/en/dashboard'"></div>
+                    <script>
+                        window.turnstile = {
+                            render: function (el, options) { window.options = options; return 'widget'; }
+                        };
+                        window.turnstile.render(document.querySelector('#challenge'), {
+                            sitekey: '0x123456789example',
+                            callback: token => { window.token = token; }
+                        });
+                    </script>
+                """
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        mailbox = Mock()
+        mailbox.next_uid.return_value = 41
+        mailbox.wait_for_code.return_value = '012345'
+        solver = AsyncMock(return_value={'token': 'solved-token', 'user_agent': None})
+        with patch('zapx.solve_turnstile', solver):
+            await self.flow.login('customer@example.test', mailbox, 15, solver_api_key='example-key')
+        solver.assert_awaited_once_with('example-key', LOGIN, '0x123456789example', action=None, data=None)
+        mailbox.wait_for_code.assert_called_once_with(41, 15, 'customer@example.test')
+        self.assertEqual(self.page.url, DASHBOARD)
 
     async def test_single_field_can_submit_without_a_verify_button(self):
         async def dispatch(route):
