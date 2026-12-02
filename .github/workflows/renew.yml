@@ -29,36 +29,55 @@ jobs:
           account = os.environ['ZAP_ACCOUNT'].split(',', 1)[0].split(':', 1)[0].strip()
           assert account.casefold().endswith('@qq.com'), 'ZAP_ACCOUNT does not end in @qq.com'
           mailbox = mailbox_for(account, os.environ)
-          recent_sender_messages = 0
-          matched = False
           try:
+              from email import policy
+              from email.parser import BytesParser
+              from email.utils import parsedate_to_datetime
+              import re
               mailbox.connect()
               mailbox.next_uid()
               print('QQ IMAP authenticated and opened INBOX read-only')
               since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime('%d-%b-%Y')
-              status, rows = mailbox.connection.uid(
-                  'SEARCH', None, 'SINCE', since, 'HEADER', 'FROM', '"zap-hosting.com"',
-              )
-              if status != 'OK':
-                  raise FlowError('IMAP search failed')
-              for uid in sorted(map(int, (rows[0] or b'').split()), reverse=True)[:12]:
-                  status, parts = mailbox.connection.uid('FETCH', str(uid), '(INTERNALDATE BODY.PEEK[])')
-                  if status != 'OK':
+              folders = [('INBOX', 'INBOX')]
+              _, listing = mailbox.connection.list()
+              for row in listing or []:
+                  if not isinstance(row, bytes):
                       continue
-                  for part in parts:
-                      if not isinstance(part, tuple):
-                          continue
-                      date = imaplib.Internaldate2tuple(part[0])
-                      if date is None or time.time() - time.mktime(date) > 3600:
-                          continue
-                      recent_sender_messages += 1
-                      if verification_code(part[1], account) is not None:
-                          matched = True
-                          break
-                  if matched:
+                  name = re.search(rb'("(?:[^"\\]|\\.)*"|[^ ]+)$', row)
+                  if name and (b'\\Junk' in row or name[0].strip(b'"').lower() in (b'junk', b'spam')):
+                      folders.append(('Junk', name[0]))
                       break
-              print(f'Recent ZAP messages checked: {recent_sender_messages}')
-              print(f'Recent six-digit ZAP code recognized: {matched}')
+              for kind, folder in folders:
+                  if kind != 'INBOX' and mailbox.connection.select(folder, readonly=True)[0] != 'OK':
+                      continue
+                  status, rows = mailbox.connection.uid(
+                      'SEARCH', None, 'SINCE', since, 'OR', 'FROM', '"zap"', 'SUBJECT', '"code"',
+                  )
+                  if status != 'OK':
+                      raise FlowError('IMAP search failed')
+                  uids = sorted(map(int, (rows[0] or b'').split()), reverse=True) if rows else []
+                  fresh = recognized = 0
+                  for uid in uids[:12]:
+                      status, parts = mailbox.connection.uid('FETCH', str(uid), '(INTERNALDATE BODY.PEEK[])')
+                      if status != 'OK':
+                          continue
+                      for part in parts:
+                          if not isinstance(part, tuple):
+                              continue
+                          date = imaplib.Internaldate2tuple(part[0])
+                          if date is not None:
+                              timestamp = time.mktime(date)
+                          else:
+                              headers = BytesParser(policy=policy.default).parsebytes(part[1], headersonly=True)
+                              try:
+                                  timestamp = parsedate_to_datetime(str(headers['Date'])).timestamp()
+                              except (ValueError, TypeError):
+                                  continue
+                          if not -300 <= time.time() - timestamp <= 3600:
+                              continue
+                          fresh += 1
+                          recognized += verification_code(part[1], account) is not None
+                  print(f'{kind}: candidates={len(uids)}, recent={fresh}, recognized={recognized}')
           except (FlowError, OSError, imaplib.IMAP4.error, ValueError) as failure:
               print(f'Mailbox probe stopped with {type(failure).__name__}')
           finally:
