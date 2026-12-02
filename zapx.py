@@ -1,4 +1,4 @@
-"""ZapX's public sign-in UI and read-only Zoho verification mail."""
+"""ZapX's public sign-in UI and read-only IMAP verification mail."""
 import asyncio
 import imaplib
 import re
@@ -9,6 +9,9 @@ from email.parser import BytesParser
 from email.utils import getaddresses, parseaddr
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
+
+from playwright.async_api import Error as BrowserError
+from playwright.async_api import TimeoutError as BrowserTimeout
 
 
 LOGIN_URL = 'https://zap-hosting.com/en/login'
@@ -24,6 +27,18 @@ OTP_INPUT = ('input[autocomplete=one-time-code]:visible, input[inputmode=numeric
              'input[name="code"]:visible, input[aria-label*="code" i]:visible, '
              'input[placeholder*="code" i]:visible')
 TIMEOUT_MS = 30000
+INTERACTIVE_LOGIN_TIMEOUT_MS = 300000
+LEGACY_FALLBACK_SECONDS = 8
+
+
+LOGIN_ERROR_PATTERNS = (
+    ('站点提示需要或未通过人机验证', r'captcha|turnstile|security check|verify (?:that )?you(?: are|.re) human'),
+    ('站点限制请求频率', r'too many (?:requests|attempts)|rate limit|try again in \d+|too often'),
+    ('站点拒绝邮件地址', r'invalid (?:e mail|email|address)|(?:e mail|email) (?:not allowed|not supported)|disposable'),
+    ('站点报告验证码发送失败', r'couldn.t send|could not send|failed to send|unable to send|error sending'),
+    ('站点报告请求受限', r'access denied|forbidden|request (?:blocked|denied)|not authorized'),
+    ('站点报告服务异常', r'something went wrong|internal server error|temporarily unavailable|try again later'),
+)
 
 
 class FlowError(RuntimeError):
@@ -82,25 +97,29 @@ def verification_code(raw, recipient):
     return codes.pop() if len(codes) == 1 else None
 
 
-class ZohoMailbox:
-    def __init__(self, host, user, password):
+class ImapMailbox:
+    def __init__(self, host, user, password, *, provider='Zoho', credential='ZOHO_MAIL_APP_PASSWORD'):
         self.host = host
         self.user = user
         self.password = password
+        self.provider = provider
+        self.credential = credential
         self.connection = None
 
     def connect(self):
         if not self.password:
-            raise FlowError('请配置 ZOHO_MAIL_APP_PASSWORD')
+            raise FlowError(f'请配置 {self.credential}')
         try:
             self.connection = imaplib.IMAP4_SSL(
                 self.host, 993, ssl_context=ssl.create_default_context(), timeout=15,
             )
             self.connection.login(self.user, self.password)
+            if self.host == 'imap.qq.com' and 'ID' in self.connection.capabilities:
+                self.connection.xatom('ID', '("name" "zap-renew")')
         except imaplib.IMAP4.error:
-            raise FlowError('Zoho IMAP 认证或收件箱访问失败，请检查 IMAP 设置、主机和应用专用密码') from None
+            raise FlowError(f'{self.provider} IMAP 认证失败，请检查 IMAP 设置和 {self.credential}') from None
         except OSError:
-            raise FlowError('无法连接 Zoho IMAP，请检查 IMAP 主机和 TCP 993 连通性') from None
+            raise FlowError(f'无法连接 {self.provider} IMAP，请检查 TCP 993 连通性') from None
 
     def close(self):
         if self.connection is not None:
@@ -113,12 +132,12 @@ class ZohoMailbox:
         # Read the current mailbox boundary just before clicking Continue with email.
         try:
             if self.connection.select('INBOX', readonly=True)[0] != 'OK':
-                raise FlowError('无法以只读模式打开 Zoho INBOX')
+                raise FlowError(f'无法以只读模式打开 {self.provider} INBOX')
             _, values = self.connection.response('UIDNEXT')
         except (imaplib.IMAP4.error, OSError):
-            raise FlowError('无法打开 Zoho INBOX') from None
+            raise FlowError(f'无法打开 {self.provider} INBOX，请检查 IMAP 服务状态') from None
         if not values or not values[0] or not values[0].isdigit():
-            raise FlowError('Zoho IMAP 未提供当前收件箱的 UIDNEXT')
+            raise FlowError(f'{self.provider} IMAP 未提供当前收件箱的 UIDNEXT')
         return int(values[0])
 
     def wait_for_code(self, start_uid, timeout, recipient):
@@ -130,14 +149,14 @@ class ZohoMailbox:
                     'SEARCH', None, 'UID', f'{start_uid}:4294967295', 'HEADER', 'FROM', '"zap-hosting.com"',
                 )
                 if status != 'OK':
-                    raise FlowError('Zoho IMAP 无法搜索新邮件')
+                    raise FlowError(f'{self.provider} IMAP 无法搜索新邮件')
                 uids = sorted(map(int, (rows[0] or b'').split()) if rows else [], reverse=True)
                 for uid in uids:
                     if uid < start_uid or uid in seen:
                         continue
                     status, parts = self.connection.uid('FETCH', str(uid).encode(), '(BODY.PEEK[])')
                     if status != 'OK':
-                        raise FlowError('Zoho IMAP 无法读取验证码邮件')
+                        raise FlowError(f'{self.provider} IMAP 无法读取验证码邮件')
                     for part in parts:
                         if isinstance(part, tuple) and isinstance(part[1], bytes):
                             code = verification_code(part[1], recipient)
@@ -145,11 +164,26 @@ class ZohoMailbox:
                                 return code
                     seen.add(uid)
             except (imaplib.IMAP4.error, OSError):
-                raise FlowError('等待验证码期间 Zoho IMAP 连接中断') from None
+                raise FlowError(f'等待验证码期间 {self.provider} IMAP 连接中断') from None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise FlowError('等待 Zoho 收件箱中的新 ZAP 验证码超时')
+                raise FlowError(f'等待 {self.provider} 收件箱中的新 ZAP 验证码超时')
             time.sleep(min(3, remaining))
+
+
+def mailbox_for(email, config):
+    if email.rpartition('@')[2].casefold() == 'qq.com':
+        return ImapMailbox(
+            'imap.qq.com', email, ''.join(config.get('QQ_MAIL_AUTH_CODE', '').split()),
+            provider='QQ 邮箱', credential='QQ_MAIL_AUTH_CODE',
+        )
+
+    host = config.get('ZOHO_MAIL_HOST') or 'imappro.zoho.com'
+    if host not in ('imap.zoho.com', 'imappro.zoho.com'):
+        raise FlowError('ZOHO_MAIL_HOST 应为 Zoho Mail 美国数据中心的官方 IMAP 主机')
+    return ImapMailbox(
+        host, config.get('ZOHO_MAIL_USER') or email, config.get('ZOHO_MAIL_APP_PASSWORD', ''),
+    )
 
 
 def matches_url(url, target):
@@ -191,44 +225,119 @@ class ZapX:
         await ready.first.wait_for(timeout=TIMEOUT_MS)
         return matches_url(self.page.url, DASHBOARD_URL) and not await self.page.locator(EMAIL_INPUT).count()
 
-    async def accept_cookies(self):
-        button = self.page.get_by_role('button', name='Accept all', exact=True)
-        if await button.first.is_visible():
-            await button.first.click(timeout=5000)
+    async def wait_for_interactive_login(self):
+        await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        try:
+            await self.page.wait_for_url(
+                lambda url: matches_url(url, DASHBOARD_URL), timeout=INTERACTIVE_LOGIN_TIMEOUT_MS,
+            )
+        except BrowserTimeout:
+            raise FlowError('等待在本地浏览器完成 ZapX 登录超时') from None
+
+    async def accept_cookies(self, *, wait_for_banner=False):
+        button = self.page.get_by_role('button', name=re.compile(r'^Accept all$', re.I)).first
+        if wait_for_banner:
+            try:
+                await button.wait_for(timeout=3000)
+            except BrowserTimeout:
+                return
+        if await button.is_visible():
+            await button.click(timeout=5000)
+            if wait_for_banner:
+                await button.wait_for(state='hidden', timeout=5000)
 
     async def login(self, email, mailbox, timeout):
-        if not matches_url(self.page.url, LOGIN_URL):
-            await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
-        form = self.page.locator(EMAIL_INPUT).first
-        await form.wait_for(timeout=TIMEOUT_MS)
-        if not matches_url(self.page.url, LOGIN_URL):
-            raise FlowError('ZapX 登录页跳转到了意外地址')
-        await self.accept_cookies()
-        await form.fill(email)
-        start_uid = await asyncio.to_thread(mailbox.next_uid)
-        await self.page.get_by_role('button', name='Continue with email', exact=True).click()
+        phase = '打开 ZapX 登录页'
+        post_responses = []
 
-        fields = self.page.locator(OTP_INPUT)
-        await fields.first.wait_for(timeout=TIMEOUT_MS)
-        code = await asyncio.to_thread(mailbox.wait_for_code, start_uid, timeout, email)
-        if not re.fullmatch(r'https://zap-hosting\.com/en/login(?:/[^?#]*)?(?:[?#].*)?', self.page.url):
-            raise FlowError('ZapX 验证码页面地址已变化')
-        count = await fields.count()
-        if count == 6:
-            for field, digit in zip(await fields.all(), code):
-                # Some widgets update state on key events and advance focus themselves.
-                await field.press_sequentially(digit)
-        elif count == 1:
-            await fields.first.press_sequentially(code)
-        else:
-            raise FlowError('无法识别 ZapX 的验证码输入框')
+        def record_response(response):
+            host = urlsplit(response.url).hostname
+            if len(post_responses) < 8 and response.request.method == 'POST' and (
+                host == 'zap-hosting.com' or (host and host.endswith('.zap-hosting.com'))
+            ):
+                post_responses.append(response)
 
-        submit = self.page.get_by_role('button', name=re.compile(
-            r'^(?:Verify(?: code| email| and (?:log in|continue))?|Confirm(?: code)?|Continue|Log in|Sign in)$', re.I,
-        )).filter(visible=True).first
-        if await submit.is_visible() and await submit.is_enabled():
-            await submit.click()
-        await self.page.wait_for_url(lambda url: matches_url(url, DASHBOARD_URL), timeout=TIMEOUT_MS)
+        self.page.on('response', record_response)
+        try:
+            if not matches_url(self.page.url, LOGIN_URL):
+                response = await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+                if response is not None and response.status >= 400:
+                    raise FlowError(f'ZapX 登录页返回 HTTP {response.status}')
+            phase = 'ZapX 邮箱登录表单'
+            form = self.page.locator(EMAIL_INPUT).first
+            await form.wait_for(timeout=TIMEOUT_MS)
+            if not matches_url(self.page.url, LOGIN_URL):
+                raise FlowError('ZapX 登录页跳转到了意外地址')
+            await self.accept_cookies()
+            await form.fill(email)
+            start_uid = await asyncio.to_thread(mailbox.next_uid)
+            phase = '发送邮箱验证码'
+            await self.page.get_by_role('button', name='Continue with email', exact=True).click()
+
+            phase = '邮箱验证码输入框'
+            fields = self.page.locator(OTP_INPUT)
+            await fields.first.wait_for(timeout=TIMEOUT_MS)
+            code = await asyncio.to_thread(mailbox.wait_for_code, start_uid, timeout, email)
+            if not re.fullmatch(r'https://zap-hosting\.com/en/login(?:/[^?#]*)?(?:[?#].*)?', self.page.url):
+                raise FlowError('ZapX 验证码页面地址已变化')
+            phase = '填写和提交邮箱验证码'
+            count = await fields.count()
+            if count == 6:
+                for field, digit in zip(await fields.all(), code):
+                    # Some widgets update state on key events and advance focus themselves.
+                    await field.press_sequentially(digit)
+            elif count == 1:
+                await fields.first.press_sequentially(code)
+            else:
+                raise FlowError('无法识别 ZapX 的验证码输入框')
+
+            submit = self.page.get_by_role('button', name=re.compile(
+                r'^(?:Verify(?: code| email| and (?:log in|continue))?|Confirm(?: code)?|Continue|Log in|Sign in)$', re.I,
+            )).filter(visible=True).first
+            if await submit.is_visible() and await submit.is_enabled():
+                await submit.click()
+            phase = '跳转到 ZapX Dashboard'
+            await self.page.wait_for_url(lambda url: matches_url(url, DASHBOARD_URL), timeout=TIMEOUT_MS)
+        except BrowserTimeout:
+            details = []
+            if post_responses:
+                details.append('ZAP POST 状态 ' + ', '.join(str(response.status) for response in post_responses))
+            else:
+                details.append('未收到 ZAP POST 响应')
+            errors = []
+            try:
+                challenge = (
+                    'just a moment' in (await self.page.title()).lower()
+                    or await self.page.locator(
+                        '#challenge-form, #challenge-running, iframe[src*="challenges.cloudflare.com"]:visible',
+                    ).first.is_visible()
+                )
+                if challenge:
+                    details.append('网站显示额外验证')
+                if await self.page.get_by_role('heading', name='Enter code', exact=True).is_visible():
+                    details.append('页面已显示 Enter code 标题')
+                elif await self.page.locator(EMAIL_INPUT).first.is_visible():
+                    details.append('页面仍显示邮箱输入框')
+                visible_errors = self.page.locator('[role=alert]:visible, [data-type=error]:visible')
+                errors = [text.strip() for text in await visible_errors.all_text_contents() if text.strip()]
+                if errors:
+                    details.append('页面显示错误提示')
+            except BrowserError:
+                pass
+            for response in post_responses[-3:]:
+                content_type = response.headers.get('content-type', '').lower()
+                if (response.status != 204 and any(kind in content_type
+                        for kind in ('application/json', 'text/plain', 'text/x-component'))):
+                    try:
+                        body = await asyncio.wait_for(response.text(), timeout=2)
+                        errors.append(body[:16384])
+                    except (BrowserError, asyncio.TimeoutError, UnicodeError):
+                        pass
+            error_text = ' '.join(errors).lower().replace('_', ' ').replace('-', ' ')
+            details.extend(label for label, pattern in LOGIN_ERROR_PATTERNS if re.search(pattern, error_text))
+            raise FlowError(f'等待{phase}超时（{"；".join(details)}）') from None
+        finally:
+            self.page.remove_listener('response', record_response)
 
     async def select_legacy_control(self, controls, service_name):
         entries = []
@@ -293,6 +402,7 @@ class ZapX:
         control = await self.select_legacy_control(controls, service_name)
 
         context = self.page.context
+        source_url = self.page.url
         others = set(context.pages) - {self.page}
         responses = []
 
@@ -303,11 +413,11 @@ class ZapX:
         context.on('response', record)
         try:
             await control.click()
-            deadline = time.monotonic() + TIMEOUT_MS / 1000
+            started = time.monotonic()
+            deadline = started + TIMEOUT_MS / 1000
             while time.monotonic() < deadline:
-                for page in context.pages:
-                    if page in others:
-                        continue
+                candidates = [page for page in context.pages if page not in others]
+                for page in candidates:
                     if matches_url(page.url, self.target):
                         await page.wait_for_load_state('domcontentloaded', timeout=TIMEOUT_MS)
                         if not matches_url(page.url, self.target):
@@ -318,15 +428,22 @@ class ZapX:
                         return
                     if self.is_other_vps(page.url):
                         raise FlowError('旧面板打开了其他 VPS，请确认 ZAP_SERVICE_NAME')
+                if (candidates == [self.page] and matches_url(self.page.url, source_url)
+                        and time.monotonic() - started >= LEGACY_FALLBACK_SECONDS):
+                    # The dashboard action can establish the Legacy session without a visible popup.
+                    response = await self.page.goto(self.target, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+                    await self.check_vps(self.page, response, '打开')
+                    return
                 await asyncio.sleep(0.25)
             raise FlowError('Open in Legacy Panel 未跳转到指定 VPS overview')
         finally:
             context.remove_listener('response', record)
 
-    async def check_vps(self, page, response, action):
+    async def check_vps(self, page, response, action, *, expected_url=None):
         if response is not None and response.status >= 400:
             raise FlowError(f'{action}后的 VPS 页面返回 HTTP {response.status}')
-        if not matches_url(page.url, self.target):
+        expected_url = expected_url or self.target
+        if not matches_url(page.url, expected_url):
             raise FlowError(f'{action}后浏览器未停留在指定 VPS 页面')
         title = (await page.title()).lower()
         error_heading = page.get_by_role('heading', name=re.compile(
@@ -335,6 +452,22 @@ class ZapX:
         if (any(text in title for text in ('just a moment', 'access denied', 'attention required'))
                 or await error_heading.is_visible()):
             raise FlowError(f'{action}后旧面板显示验证或拒绝页面')
+
+        if matches_url(expected_url, self.target):
+            ready = 'overview - zap-hosting' in title
+        else:
+            ready = await page.get_by_role('heading', name='Resource Monitor', exact=True).is_visible()
+        if not ready:
+            raise FlowError(f'{action}后未确认指定 VPS 页面已加载')
+
+    async def visit_monitoring(self):
+        await self.accept_cookies(wait_for_banner=True)
+        monitoring = self.target.rstrip('/').rsplit('/', 1)[0] + '/monitoring/'
+        response = await self.page.goto(monitoring, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        await self.check_vps(self.page, response, '打开 Monitoring', expected_url=monitoring)
+
+        response = await self.page.goto(self.target, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        await self.check_vps(self.page, response, '返回 Overview')
 
     async def refresh(self, stay_duration):
         await asyncio.sleep(stay_duration)

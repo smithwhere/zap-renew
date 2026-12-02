@@ -4,6 +4,7 @@
 cron: 0 8 * * 1
 new Env('zap-renew')
 """
+import argparse
 import asyncio
 import hashlib
 import json
@@ -20,7 +21,7 @@ from playwright.async_api import Error as BrowserError
 from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 
-from zapx import FlowError, ZapX, ZohoMailbox, valid_legacy_url
+from zapx import FlowError, ZapX, mailbox_for, valid_legacy_url
 
 
 SESSION_DIR = Path(__file__).parent / 'sessions'
@@ -119,7 +120,7 @@ async def save_session(context, path):
             temp.unlink(missing_ok=True)
 
 
-async def run_account(browser, email, target, mailbox, stay_duration, otp_timeout):
+async def run_account(browser, email, target, mailbox, stay_duration, otp_timeout, *, interactive_login):
     filename = hashlib.sha256(email.casefold().encode()).hexdigest() + '-zapx.json'
     session_file = SESSION_DIR / filename
     persist = os.environ.get('GITHUB_ACTIONS') != 'true'
@@ -133,10 +134,22 @@ async def run_account(browser, email, target, mailbox, stay_duration, otp_timeou
         state = None
     try:
         flow = ZapX(await context.new_page(), target)
-        if state is not None and await flow.has_session():
+        session_valid = False
+        if state is not None:
+            try:
+                session_valid = await flow.has_session()
+            except BrowserTimeout:
+                if not interactive_login:
+                    raise
+
+        if session_valid:
             Logger.log('登录', '已复用本地 ZapX 会话', 'OK')
+        elif interactive_login:
+            Logger.log('登录', '请在打开的 Chromium 窗口完成 ZAP 登录和网站要求的验证', 'WAIT')
+            await flow.wait_for_interactive_login()
+            Logger.log('登录', '已进入 Dashboard', 'OK')
         else:
-            Logger.log('登录', '使用 Zoho 收件箱接收 ZapX 验证码', 'WAIT')
+            Logger.log('登录', f'使用 {mailbox.provider} 收件箱接收 ZapX 验证码', 'WAIT')
             try:
                 await asyncio.to_thread(mailbox.connect)
                 await flow.login(email, mailbox, otp_timeout)
@@ -146,7 +159,8 @@ async def run_account(browser, email, target, mailbox, stay_duration, otp_timeou
 
         Logger.log('VPS', '从 My services 打开旧面板', 'WAIT')
         await flow.open_legacy(os.environ.get('ZAP_SERVICE_NAME', '').strip())
-        Logger.log('保活', f'已到指定 VPS 页面，停留 {stay_duration} 秒后刷新', 'WAIT')
+        await flow.visit_monitoring()
+        Logger.log('保活', f'已查看 Monitoring 并返回 Overview，停留 {stay_duration} 秒后刷新', 'WAIT')
         await flow.refresh(stay_duration)
         if persist:
             try:
@@ -158,16 +172,16 @@ async def run_account(browser, email, target, mailbox, stay_duration, otp_timeou
         await context.close()
 
 
-async def main():
+async def main(*, interactive_login=False):
+    if interactive_login and os.environ.get('GITHUB_ACTIONS') == 'true':
+        Logger.log('配置', '交互登录需要本地可见的浏览器窗口', 'ERROR')
+        return False
+
     accounts = parse_accounts(os.environ.get('ZAP_ACCOUNT') or os.environ.get('ACCOUNTS_ZAP')
                               or os.environ.get('ACCOUNTS', ''))
     target = os.environ.get('ZAP_VPS_URL', '').strip()
     if not accounts or not valid_legacy_url(target):
         Logger.log('配置', '请设置 ZAP_ACCOUNT 和有效的 ZAP_VPS_URL', 'ERROR')
-        return False
-    host = os.environ.get('ZOHO_MAIL_HOST') or 'imappro.zoho.com'
-    if host not in ('imap.zoho.com', 'imappro.zoho.com'):
-        Logger.log('配置', 'ZOHO_MAIL_HOST 应为 Zoho Mail 美国数据中心的官方 IMAP 主机', 'ERROR')
         return False
     try:
         proxy = browser_proxy(os.environ.get('ZAP_PROXY_URL', '').strip())
@@ -183,7 +197,7 @@ async def main():
     async with async_playwright() as playwright:
         try:
             browser = await playwright.chromium.launch(
-                proxy=proxy, headless=os.environ.get('ZAP_HEADLESS', '1') != '0',
+                proxy=proxy, headless=not interactive_login and os.environ.get('ZAP_HEADLESS', '1') != '0',
             )
         except BrowserError:
             Logger.log('启动', 'Chromium 启动失败，请运行 playwright install chromium', 'ERROR')
@@ -192,12 +206,12 @@ async def main():
             try:
                 for index, email in enumerate(accounts, 1):
                     Logger.log('账号', f'处理账号 {index}/{len(accounts)}')
-                    mailbox = ZohoMailbox(
-                        host, os.environ.get('ZOHO_MAIL_USER') or email,
-                        os.environ.get('ZOHO_MAIL_APP_PASSWORD', ''),
-                    )
                     try:
-                        await run_account(browser, email, target, mailbox, stay_duration, otp_timeout)
+                        mailbox = None if interactive_login else mailbox_for(email, os.environ)
+                        await run_account(
+                            browser, email, target, mailbox, stay_duration, otp_timeout,
+                            interactive_login=interactive_login,
+                        )
                     except FlowError as error:
                         Logger.log('结果', str(error), 'ERROR')
                         results.append(False)
@@ -225,4 +239,7 @@ async def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(0 if asyncio.run(main()) else 1)
+    parser = argparse.ArgumentParser(description='打开并刷新 ZAP-Hosting Legacy VPS 页面')
+    parser.add_argument('--interactive-login', action='store_true', help='在本地 Chromium 窗口手动完成 ZAP 登录')
+    args = parser.parse_args()
+    raise SystemExit(0 if asyncio.run(main(interactive_login=args.interactive_login)) else 1)

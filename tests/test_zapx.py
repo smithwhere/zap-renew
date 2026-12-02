@@ -1,10 +1,11 @@
+import asyncio
 import unittest
 from email.message import EmailMessage
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from playwright.async_api import async_playwright
 
-from zapx import FlowError, ZohoMailbox, ZapX
+from zapx import FlowError, ImapMailbox, ZapX, mailbox_for
 
 
 LOGIN = 'https://zap-hosting.com/en/login'
@@ -12,6 +13,10 @@ DASHBOARD = 'https://zap-hosting.com/en/dashboard'
 SERVICES = 'https://zap-hosting.com/en/services'
 TARGET = 'https://legacy.zap-hosting.com/en/customer/vserver/show/123456/overview/'
 WRONG = TARGET.replace('123456', '987654')
+MONITORING = TARGET.replace('/overview/', '/monitoring/')
+OVERVIEW_HTML = '<title>Overview - ZAP-Hosting</title><h1>VPS overview</h1>'
+MONITORING_HTML = '<title>Resource Monitor - ZAP-Hosting</title><h2>Resource Monitor</h2>'
+COOKIE_HTML = """<button onclick="document.cookie='consent=all; path=/';this.remove()">Accept all</button>"""
 
 
 def mail(sender, body, subject='Your ZapX sign-in code', html=False, recipient='customer@example.test'):
@@ -24,8 +29,42 @@ def mail(sender, body, subject='Your ZapX sign-in code', html=False, recipient='
 
 
 class MailboxTests(unittest.TestCase):
+    def test_qq_account_uses_qq_imap_even_with_existing_zoho_secrets(self):
+        mailbox = mailbox_for('123456@QQ.COM', {
+            'QQ_MAIL_AUTH_CODE': 'qq-code',
+            'ZOHO_MAIL_USER': 'old@example.test',
+            'ZOHO_MAIL_APP_PASSWORD': 'zoho-password',
+        })
+        with patch('zapx.imaplib.IMAP4_SSL') as connect:
+            connect.return_value.capabilities = ('IMAP4REV1', 'ID')
+            mailbox.connect()
+        self.assertEqual(connect.call_args.args, ('imap.qq.com', 993))
+        connect.return_value.login.assert_called_once_with('123456@QQ.COM', 'qq-code')
+        connect.return_value.xatom.assert_called_once_with('ID', '("name" "zap-renew")')
+
+    def test_qq_account_without_authorization_code_does_not_use_zoho_password(self):
+        mailbox = mailbox_for('123456@qq.com', {'ZOHO_MAIL_APP_PASSWORD': 'other-secret'})
+        with patch('zapx.imaplib.IMAP4_SSL') as connect:
+            with self.assertRaisesRegex(FlowError, 'QQ_MAIL_AUTH_CODE'):
+                mailbox.connect()
+        connect.assert_not_called()
+
+    def test_zoho_account_retains_its_separate_receiving_address(self):
+        mailbox = mailbox_for('zap@example.test', {
+            'ZOHO_MAIL_USER': 'inbox@example.test',
+            'ZOHO_MAIL_APP_PASSWORD': 'zoho-password',
+            'ZOHO_MAIL_HOST': 'imap.zoho.com',
+            'QQ_MAIL_AUTH_CODE': 'other-secret',
+        })
+        with patch('zapx.imaplib.IMAP4_SSL') as connect:
+            connect.return_value.capabilities = ('IMAP4REV1',)
+            mailbox.connect()
+        self.assertEqual(connect.call_args.args, ('imap.zoho.com', 993))
+        connect.return_value.login.assert_called_once_with('inbox@example.test', 'zoho-password')
+        connect.return_value.xatom.assert_not_called()
+
     def test_reads_only_new_zap_code_and_leaves_mail_unread(self):
-        mailbox = ZohoMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
+        mailbox = ImapMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
         mailbox.connection = connection = Mock()
         connection.select.return_value = ('OK', [b'43'])
         connection.response.return_value = ('UIDNEXT', [b'41'])
@@ -52,7 +91,7 @@ class MailboxTests(unittest.TestCase):
         self.assertNotIn(b'40', fetched)
 
     def test_rejects_conflicting_codes_and_reports_timeout_without_message_content(self):
-        mailbox = ZohoMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
+        mailbox = ImapMailbox('imappro.zoho.com', 'customer@example.test', 'app-password')
         mailbox.connection = connection = Mock()
         connection.uid.side_effect = [('OK', [b'41']), ('OK', [(b'header', mail(
             'auth@zap-hosting.com', 'Code: 012345 or 654321',
@@ -96,8 +135,8 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
                   <article><h3>Right server</h3><button onclick="window.open('/migrate')">Migrate to ZapX</button><button onclick="window.open('{TARGET}')">Open in Legacy Panel</button></article>
                 """
             else:
-                body = '<h1>VPS overview</h1>'
-            await route.fulfill(content_type='text/html', body='<title>Panel</title>' + body)
+                body = OVERVIEW_HTML
+            await route.fulfill(content_type='text/html', body=body)
 
         await self.context.route('**/*', dispatch)
         await self.page.goto(LOGIN)
@@ -112,6 +151,27 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(visited.count(TARGET), 2)
         self.assertNotIn(WRONG, visited)
         self.assertNotIn('https://zap-hosting.com/migrate', visited)
+
+    async def test_login_reports_which_step_timed_out(self):
+        async def dispatch(route):
+            if route.request.method == 'POST':
+                await route.fulfill(status=200, content_type='application/json',
+                                    body='{"error":"Turnstile verification failed: private-site-response"}')
+                return
+            await route.fulfill(content_type='text/html', body='''
+                <input type="email" aria-label="Email address">
+                <button onclick="fetch('/test/request-code', {method: 'POST'})">Continue with email</button>
+            ''')
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(LOGIN)
+        mailbox = Mock()
+        mailbox.next_uid.return_value = 41
+        with patch('zapx.TIMEOUT_MS', 150):
+            with self.assertRaisesRegex(FlowError, '等待邮箱验证码输入框超时.*200.*人机验证') as error:
+                await self.flow.login('customer@example.test', mailbox, 15)
+        self.assertNotIn('private-site-response', str(error.exception))
+        mailbox.wait_for_code.assert_not_called()
 
     async def test_single_field_can_submit_without_a_verify_button(self):
         async def dispatch(route):
@@ -131,6 +191,28 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.flow.login('customer@example.test', mailbox, 15)
         self.assertEqual(self.page.url, DASHBOARD)
 
+    async def test_interactive_sign_in_waits_for_browser_user(self):
+        async def dispatch(route):
+            body = """<input type="email" aria-label="Email address">
+                <button onclick="location.href='/en/dashboard'">Complete sign-in</button>"""
+            if route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        sign_in = asyncio.create_task(self.flow.wait_for_interactive_login())
+        try:
+            form = self.page.get_by_role('textbox', name='Email address')
+            await form.wait_for(timeout=3000)
+            self.assertEqual(await form.input_value(), '')
+            self.assertFalse(sign_in.done())
+            await self.page.get_by_role('button', name='Complete sign-in').click()
+            await asyncio.wait_for(sign_in, 3)
+        finally:
+            if not sign_in.done():
+                sign_in.cancel()
+        self.assertEqual(self.page.url, DASHBOARD)
+
     async def test_chooses_matching_link_and_rejects_error_response(self):
         async def dispatch(route):
             if route.request.url == DASHBOARD:
@@ -147,6 +229,41 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.goto(DASHBOARD)
         with self.assertRaisesRegex(FlowError, '403'):
             await self.flow.open_legacy()
+
+    async def test_legacy_fallback_visits_monitoring_with_cookie_then_refreshes_overview(self):
+        visited = []
+        legacy_requested = False
+
+        async def dispatch(route):
+            nonlocal legacy_requested
+            url = route.request.url
+            visited.append(url)
+            if url == DASHBOARD:
+                body = """<button onclick="fetch('/prepare-legacy', {method: 'POST'})">Open in Legacy Panel</button>"""
+            elif url == 'https://zap-hosting.com/prepare-legacy':
+                legacy_requested = True
+                await route.fulfill(status=204)
+                return
+            elif url == MONITORING:
+                self.assertIn('consent=all', (await route.request.all_headers()).get('cookie', ''))
+                body = MONITORING_HTML
+            else:
+                self.assertEqual(url, TARGET)
+                self.assertTrue(legacy_requested)
+                body = OVERVIEW_HTML + COOKIE_HTML
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(DASHBOARD)
+        with patch('zapx.LEGACY_FALLBACK_SECONDS', 0.5, create=True), patch('zapx.TIMEOUT_MS', 1500):
+            await self.flow.open_legacy()
+        await self.flow.visit_monitoring()
+        await self.flow.refresh(0)
+        self.assertEqual(visited, [
+            DASHBOARD, 'https://zap-hosting.com/prepare-legacy',
+            TARGET, MONITORING, TARGET, TARGET,
+        ])
+        self.assertEqual(self.flow.page.url, TARGET)
 
     async def test_service_name_never_uses_a_siblings_legacy_link(self):
         async def dispatch(route):
