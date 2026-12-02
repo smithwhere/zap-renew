@@ -115,8 +115,19 @@ class MailboxTests(unittest.TestCase):
             self.assertEqual(mailbox.wait_for_code(41, 10, 'customer@example.test'), '012345')
         connect.assert_called_once()
         replacement.select.assert_called_once_with('INBOX', readonly=True)
-        self.assertEqual(replacement.uid.call_args_list[0].args[2:4], ('UID', '41:4294967295'))
+        self.assertEqual(replacement.uid.call_args_list[0].args, ('SEARCH', None, 'UID', '41:*'))
         self.assertEqual(replacement.uid.call_args_list[1].args[1], b'41')
+
+    def test_qq_searches_new_uid_range_and_verifies_sender_locally(self):
+        mailbox = ImapMailbox('imap.qq.com', 'customer@example.test', 'app-password', provider='QQ')
+        mailbox.connection = connection = Mock()
+        connection.uid.side_effect = [
+            ('OK', [b'41 42']),
+            ('OK', [(b'header', mail('sender@example.test', '123456'))]),
+            ('OK', [(b'header', mail('auth@zap-hosting.com', '012345'))]),
+        ]
+        self.assertEqual(mailbox.wait_for_code(41, 10, 'customer@example.test'), '012345')
+        self.assertEqual(connection.uid.call_args_list[0].args, ('SEARCH', None, 'UID', '41:*'))
 
 
 class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):

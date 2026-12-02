@@ -160,9 +160,12 @@ class ImapMailbox:
         reconnects = 0
         while True:
             try:
-                status, rows = self.connection.uid(
-                    'SEARCH', None, 'UID', f'{start_uid}:4294967295', 'HEADER', 'FROM', '"zap-hosting.com"',
-                )
+                if self.host == 'imap.qq.com':
+                    status, rows = self.connection.uid('SEARCH', None, 'UID', f'{start_uid}:*')
+                else:
+                    status, rows = self.connection.uid(
+                        'SEARCH', None, 'UID', f'{start_uid}:4294967295', 'HEADER', 'FROM', '"zap-hosting.com"',
+                    )
                 if status != 'OK':
                     raise FlowError(f'{self.provider} IMAP 无法搜索新邮件')
                 uids = sorted(map(int, (rows[0] or b'').split()) if rows else [], reverse=True)
@@ -178,9 +181,10 @@ class ImapMailbox:
                             if code:
                                 return code
                     seen.add(uid)
-            except (imaplib.IMAP4.error, OSError):
+            except (imaplib.IMAP4.error, OSError) as error:
                 if reconnects >= 2 or time.monotonic() >= deadline:
-                    raise FlowError(f'等待验证码期间 {self.provider} IMAP 连接中断，重新连接失败') from None
+                    kind = '服务器拒绝命令' if type(error) is imaplib.IMAP4.error else '连接中断'
+                    raise FlowError(f'等待验证码期间 {self.provider} IMAP {kind}，重新连接失败') from None
                 reconnects += 1
                 self.close()
                 self.connect()
