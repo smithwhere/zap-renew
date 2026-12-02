@@ -1,8 +1,7 @@
 name: ZAP Renew
 
 on:
-  push:
-    branches: [verify/turnstile-error-code-mx68s7w8]
+  workflow_dispatch:  # 手动触发
 
 permissions:
   contents: read
@@ -70,5 +69,5 @@ jobs:
 
       - name: Run renew script
         if: steps.schedule_check.outputs.should_run == 'true'
-        run: python -u runner-turnstile-check.py
+        run: python -u zap-renew.py
         timeout-minutes: 15
