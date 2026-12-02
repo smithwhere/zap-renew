@@ -1,7 +1,8 @@
 import asyncio
+import imaplib
 import unittest
 from email.message import EmailMessage
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from playwright.async_api import async_playwright
 
@@ -99,6 +100,35 @@ class MailboxTests(unittest.TestCase):
         with self.assertRaisesRegex(FlowError, '等待 Zoho'):
             mailbox.wait_for_code(41, 0, 'customer@example.test')
 
+    def test_reconnects_after_connection_abort_without_losing_uid_boundary(self):
+        mailbox = ImapMailbox('imap.qq.com', 'customer@example.test', 'app-password', provider='QQ')
+        original = Mock()
+        replacement = Mock()
+        mailbox.connection = original
+        original.uid.side_effect = imaplib.IMAP4.abort('closed')
+        replacement.select.return_value = ('OK', [b'2'])
+        replacement.uid.side_effect = [
+            ('OK', [b'40 41']),
+            ('OK', [(b'header', mail('auth@zap-hosting.com', '012345'))]),
+        ]
+        with patch.object(mailbox, 'connect', side_effect=lambda: setattr(mailbox, 'connection', replacement)) as connect:
+            self.assertEqual(mailbox.wait_for_code(41, 10, 'customer@example.test'), '012345')
+        connect.assert_called_once()
+        replacement.select.assert_called_once_with('INBOX', readonly=True)
+        self.assertEqual(replacement.uid.call_args_list[0].args, ('SEARCH', None, 'UID', '41:*'))
+        self.assertEqual(replacement.uid.call_args_list[1].args[1], b'41')
+
+    def test_qq_searches_new_uid_range_and_verifies_sender_locally(self):
+        mailbox = ImapMailbox('imap.qq.com', 'customer@example.test', 'app-password', provider='QQ')
+        mailbox.connection = connection = Mock()
+        connection.uid.side_effect = [
+            ('OK', [b'41 42']),
+            ('OK', [(b'header', mail('sender@example.test', '123456'))]),
+            ('OK', [(b'header', mail('auth@zap-hosting.com', '012345'))]),
+        ]
+        self.assertEqual(mailbox.wait_for_code(41, 10, 'customer@example.test'), '012345')
+        self.assertEqual(connection.uid.call_args_list[0].args, ('SEARCH', None, 'UID', '41:*'))
+
 
 class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -173,6 +203,58 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('private-site-response', str(error.exception))
         mailbox.wait_for_code.assert_not_called()
 
+    async def test_visible_verification_rejection_stops_before_mailbox_poll(self):
+        await self.context.route('**/*', lambda route: route.fulfill(content_type='text/html', body="""
+            <input type="email">
+            <button onclick="document.querySelector('[role=alert]').hidden=false">Continue with email</button>
+            <div role="alert" hidden>Turnstile verification failed</div>
+        """))
+        mailbox = Mock()
+        with self.assertRaisesRegex(FlowError, '人机验证.*--interactive-login'):
+            await asyncio.wait_for(self.flow.login('customer@example.test', mailbox, 15), 5)
+        mailbox.wait_for_code.assert_not_called()
+
+    async def test_solver_supplies_token_via_site_callback_before_email_submission(self):
+        async def dispatch(route):
+            if route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            else:
+                body = """
+                    <script type="application/json">{"turnstileSiteKey":"0x123456789example"}</script>
+                    <input type="email">
+                    <div id="challenge"></div>
+                    <button onclick="window.submitRequested = true;
+                        if (window.token === 'solved-token') document.querySelector('#otp').hidden = false">
+                        Continue with email</button>
+                    <div id="otp" hidden><input autocomplete="one-time-code"
+                        oninput="if (this.value === '012345') location.href='/en/dashboard'"></div>
+                    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"></script>
+                    <script>
+                        window.turnstile.render(document.querySelector('#challenge'), {
+                            sitekey: '0x123456789example',
+                            callback: token => {
+                                window.token = token;
+                                if (window.submitRequested && token === 'solved-token')
+                                    document.querySelector('#otp').hidden = false;
+                            }
+                        });
+                    </script>
+                """
+            await route.fulfill(content_type='text/html', body=body, headers={
+                'Content-Security-Policy': "script-src 'unsafe-inline' https://challenges.cloudflare.com",
+            })
+
+        await self.context.route('**/*', dispatch)
+        mailbox = Mock()
+        mailbox.next_uid.return_value = 41
+        mailbox.wait_for_code.return_value = '012345'
+        solver = AsyncMock(return_value={'token': 'solved-token', 'user_agent': None})
+        with patch('zapx.solve_turnstile', solver):
+            await self.flow.login('customer@example.test', mailbox, 15, solver_api_key='example-key')
+        solver.assert_awaited_once_with('example-key', LOGIN, '0x123456789example')
+        mailbox.wait_for_code.assert_called_once_with(41, 15, 'customer@example.test')
+        self.assertEqual(self.page.url, DASHBOARD)
+
     async def test_single_field_can_submit_without_a_verify_button(self):
         async def dispatch(route):
             body = """<input type="email" aria-label="Email address">
@@ -189,6 +271,33 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         mailbox.next_uid.return_value = 41
         mailbox.wait_for_code.return_value = '012345'
         await self.flow.login('customer@example.test', mailbox, 15)
+        self.assertEqual(self.page.url, DASHBOARD)
+
+    async def test_late_cookie_banner_does_not_block_email_submission(self):
+        async def dispatch(route):
+            if route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            else:
+                body = """
+                    <input type="email" oninput="document.querySelector('#consent').hidden = false">
+                    <button onclick="document.querySelector('#otp').hidden = false">Continue with email</button>
+                    <div id="consent" hidden style="position: fixed; inset: 0; z-index: 10; background: white">
+                        <button onclick="this.parentElement.remove()">Accept all</button>
+                    </div>
+                    <div id="otp" hidden>
+                        <input autocomplete="one-time-code"
+                               oninput="if (this.value === '012345') location.href='/en/dashboard'">
+                    </div>
+                """
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        self.page.set_default_timeout(2000)
+        mailbox = Mock()
+        mailbox.next_uid.return_value = 41
+        mailbox.wait_for_code.return_value = '012345'
+        await self.flow.login('customer@example.test', mailbox, 15)
+        mailbox.wait_for_code.assert_called_once_with(41, 15, 'customer@example.test')
         self.assertEqual(self.page.url, DASHBOARD)
 
     async def test_interactive_sign_in_waits_for_browser_user(self):
@@ -211,6 +320,37 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         finally:
             if not sign_in.done():
                 sign_in.cancel()
+        self.assertEqual(self.page.url, DASHBOARD)
+
+    async def test_interactive_login_uses_mailbox_only_after_user_opens_code_prompt(self):
+        async def dispatch(route):
+            body = """
+                <button onclick="document.querySelector('#code').hidden = false">Finish verification</button>
+                <div id="code" hidden>
+                  <input autocomplete="one-time-code"
+                         oninput="if (this.value === '012345') location.href='/en/dashboard'">
+                </div>
+            """
+            if route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        mailbox = Mock()
+        mailbox.wait_for_code.return_value = '012345'
+        sign_in = asyncio.create_task(self.flow.wait_for_interactive_login(
+            email='customer@example.test', mailbox=mailbox, start_uid=41, otp_timeout=15,
+        ))
+        try:
+            user_action = self.page.get_by_role('button', name='Finish verification')
+            await user_action.wait_for(timeout=3000)
+            mailbox.wait_for_code.assert_not_called()
+            await user_action.click()
+            await asyncio.wait_for(sign_in, 3)
+        finally:
+            if not sign_in.done():
+                sign_in.cancel()
+        mailbox.wait_for_code.assert_called_once_with(41, 15, 'customer@example.test')
         self.assertEqual(self.page.url, DASHBOARD)
 
     async def test_chooses_matching_link_and_rejects_error_response(self):
