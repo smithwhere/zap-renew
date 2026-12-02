@@ -150,7 +150,8 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_reports_which_step_timed_out(self):
         async def dispatch(route):
             if route.request.method == 'POST':
-                await route.fulfill(status=429, body='private-site-response')
+                await route.fulfill(status=200, content_type='application/json',
+                                    body='{"error":"Turnstile verification failed: private-site-response"}')
                 return
             await route.fulfill(content_type='text/html', body='''
                 <input type="email" aria-label="Email address">
@@ -162,7 +163,7 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         mailbox = Mock()
         mailbox.next_uid.return_value = 41
         with patch('zapx.TIMEOUT_MS', 150):
-            with self.assertRaisesRegex(FlowError, '等待邮箱验证码输入框超时.*429') as error:
+            with self.assertRaisesRegex(FlowError, '等待邮箱验证码输入框超时.*200.*人机验证') as error:
                 await self.flow.login('customer@example.test', mailbox, 15)
         self.assertNotIn('private-site-response', str(error.exception))
         mailbox.wait_for_code.assert_not_called()

@@ -29,6 +29,16 @@ OTP_INPUT = ('input[autocomplete=one-time-code]:visible, input[inputmode=numeric
 TIMEOUT_MS = 30000
 
 
+LOGIN_ERROR_PATTERNS = (
+    ('站点提示需要或未通过人机验证', r'captcha|turnstile|security check|verify (?:that )?you(?: are|.re) human'),
+    ('站点限制请求频率', r'too many (?:requests|attempts)|rate limit|try again in \d+|too often'),
+    ('站点拒绝邮件地址', r'invalid (?:e mail|email|address)|(?:e mail|email) (?:not allowed|not supported)|disposable'),
+    ('站点报告验证码发送失败', r'couldn.t send|could not send|failed to send|unable to send|error sending'),
+    ('站点报告请求受限', r'access denied|forbidden|request (?:blocked|denied)|not authorized'),
+    ('站点报告服务异常', r'something went wrong|internal server error|temporarily unavailable|try again later'),
+)
+
+
 class FlowError(RuntimeError):
     """A fixed message safe to include in an Actions log."""
 
@@ -220,14 +230,14 @@ class ZapX:
 
     async def login(self, email, mailbox, timeout):
         phase = '打开 ZapX 登录页'
-        post_statuses = []
+        post_responses = []
 
         def record_response(response):
             host = urlsplit(response.url).hostname
-            if response.request.method == 'POST' and (
+            if len(post_responses) < 8 and response.request.method == 'POST' and (
                 host == 'zap-hosting.com' or (host and host.endswith('.zap-hosting.com'))
             ):
-                post_statuses.append(response.status)
+                post_responses.append(response)
 
         self.page.on('response', record_response)
         try:
@@ -272,10 +282,11 @@ class ZapX:
             await self.page.wait_for_url(lambda url: matches_url(url, DASHBOARD_URL), timeout=TIMEOUT_MS)
         except BrowserTimeout:
             details = []
-            if post_statuses:
-                details.append('ZAP POST 状态 ' + ', '.join(str(status) for status in post_statuses[:8]))
+            if post_responses:
+                details.append('ZAP POST 状态 ' + ', '.join(str(response.status) for response in post_responses))
             else:
                 details.append('未收到 ZAP POST 响应')
+            errors = []
             try:
                 challenge = (
                     'just a moment' in (await self.page.title()).lower()
@@ -290,10 +301,22 @@ class ZapX:
                 elif await self.page.locator(EMAIL_INPUT).first.is_visible():
                     details.append('页面仍显示邮箱输入框')
                 visible_errors = self.page.locator('[role=alert]:visible, [data-type=error]:visible')
-                if any(text.strip() for text in await visible_errors.all_text_contents()):
+                errors = [text.strip() for text in await visible_errors.all_text_contents() if text.strip()]
+                if errors:
                     details.append('页面显示错误提示')
             except BrowserError:
                 pass
+            for response in post_responses[-3:]:
+                content_type = response.headers.get('content-type', '').lower()
+                if (response.status != 204 and any(kind in content_type
+                        for kind in ('application/json', 'text/plain', 'text/x-component'))):
+                    try:
+                        body = await asyncio.wait_for(response.text(), timeout=2)
+                        errors.append(body[:16384])
+                    except (BrowserError, asyncio.TimeoutError, UnicodeError):
+                        pass
+            error_text = ' '.join(errors).lower().replace('_', ' ').replace('-', ' ')
+            details.extend(label for label, pattern in LOGIN_ERROR_PATTERNS if re.search(pattern, error_text))
             raise FlowError(f'等待{phase}超时（{"；".join(details)}）') from None
         finally:
             self.page.remove_listener('response', record_response)
