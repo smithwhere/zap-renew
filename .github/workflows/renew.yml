@@ -1,6 +1,9 @@
 name: ZAP Renew
 
 on:
+  schedule:
+    - cron: '0 0 * * 1'  # 北京时间每周一 08:00
+    - cron: '0 0 * * 3'  # 北京时间每周三 08:00，检查周一运行
   workflow_dispatch:  # 手动触发
 
 permissions:
