@@ -190,6 +190,7 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
                 body = '<h1>Dashboard</h1>'
             else:
                 body = """
+                    <meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">
                     <input type="email">
                     <div id="challenge"></div>
                     <button onclick="if (window.token === 'solved-token')
@@ -206,7 +207,9 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
                         });
                     </script>
                 """
-            await route.fulfill(content_type='text/html', body=body)
+            await route.fulfill(content_type='text/html', body=body, headers={
+                'Content-Security-Policy': "script-src 'unsafe-inline'",
+            })
 
         await self.context.route('**/*', dispatch)
         mailbox = Mock()

@@ -369,8 +369,8 @@ class ZapX:
                 start_uid = await asyncio.to_thread(mailbox.next_uid)
                 if solver_api_key:
                     phase = '读取 Turnstile 控件'
-                    await self.page.wait_for_function('window.__zapChallenge?.parameters?.sitekey', timeout=TIMEOUT_MS)
-                    parameters = await self.page.evaluate('window.__zapChallenge.parameters')
+                    await self.page.wait_for_function('() => window.__zapChallenge?.parameters?.sitekey', timeout=TIMEOUT_MS)
+                    parameters = await self.page.evaluate('() => window.__zapChallenge.parameters')
                     if not parameters['ready']:
                         phase = '等待 YesCaptcha 验证'
                         solution = await solve_turnstile(
