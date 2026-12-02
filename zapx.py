@@ -225,11 +225,27 @@ class ZapX:
         await ready.first.wait_for(timeout=TIMEOUT_MS)
         return matches_url(self.page.url, DASHBOARD_URL) and not await self.page.locator(EMAIL_INPUT).count()
 
-    async def wait_for_interactive_login(self):
+    async def wait_for_interactive_login(self, *, email=None, mailbox=None, start_uid=None, otp_timeout=120):
         await self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        deadline = time.monotonic() + INTERACTIVE_LOGIN_TIMEOUT_MS / 1000
+        fields = self.page.locator(OTP_INPUT)
+        while mailbox is not None and time.monotonic() < deadline:
+            if matches_url(self.page.url, DASHBOARD_URL):
+                return
+            if self.is_code_page() and await fields.first.is_visible():
+                remaining = max(1, int(deadline - time.monotonic()))
+                try:
+                    code = await asyncio.to_thread(mailbox.wait_for_code, start_uid, min(otp_timeout, remaining), email)
+                except FlowError as error:
+                    print(f'{error}。请在浏览器中手动填写邮件验证码。', flush=True)
+                else:
+                    if self.is_code_page() and await fields.first.is_visible():
+                        await self.submit_code(code)
+                break
+            await asyncio.sleep(0.2)
         try:
             await self.page.wait_for_url(
-                lambda url: matches_url(url, DASHBOARD_URL), timeout=INTERACTIVE_LOGIN_TIMEOUT_MS,
+                lambda url: matches_url(url, DASHBOARD_URL), timeout=max(1, (deadline - time.monotonic()) * 1000),
             )
         except BrowserTimeout:
             raise FlowError('等待在本地浏览器完成 ZapX 登录超时') from None
@@ -245,6 +261,28 @@ class ZapX:
             await button.click(timeout=5000)
             if wait_for_banner:
                 await button.wait_for(state='hidden', timeout=5000)
+
+    def is_code_page(self):
+        return bool(re.fullmatch(r'https://zap-hosting\.com/en/login(?:/[^?#]*)?(?:[?#].*)?', self.page.url))
+
+    async def submit_code(self, code):
+        if not self.is_code_page():
+            raise FlowError('ZAP 验证码页面地址已变化')
+        fields = self.page.locator(OTP_INPUT)
+        count = await fields.count()
+        if count == 6:
+            for field, digit in zip(await fields.all(), code):
+                await field.press_sequentially(digit)
+        elif count == 1:
+            await fields.first.press_sequentially(code)
+        else:
+            raise FlowError('无法识别 ZAP 的验证码输入框')
+
+        submit = self.page.get_by_role('button', name=re.compile(
+            r'^(?:Verify(?: code| email| and (?:log in|continue))?|Confirm(?: code)?|Continue|Log in|Sign in)$', re.I,
+        )).filter(visible=True).first
+        if self.is_code_page() and await submit.is_visible() and await submit.is_enabled():
+            await submit.click()
 
     async def login(self, email, mailbox, timeout):
         phase = '打开 ZapX 登录页'
@@ -276,26 +314,17 @@ class ZapX:
 
             phase = '邮箱验证码输入框'
             fields = self.page.locator(OTP_INPUT)
-            await fields.first.wait_for(timeout=TIMEOUT_MS)
+            challenge_error = self.page.locator('[role=alert]:visible, [data-type=error]:visible').filter(
+                has_text=re.compile(LOGIN_ERROR_PATTERNS[0][1], re.I),
+            )
+            await fields.or_(challenge_error).first.wait_for(timeout=TIMEOUT_MS)
+            if not await fields.first.is_visible() and await challenge_error.first.is_visible():
+                raise FlowError('ZAP 要求完成人机验证。请在本地运行 python zap-renew.py --interactive-login')
+            if not self.is_code_page():
+                raise FlowError('ZAP 验证码页面地址已变化')
             code = await asyncio.to_thread(mailbox.wait_for_code, start_uid, timeout, email)
-            if not re.fullmatch(r'https://zap-hosting\.com/en/login(?:/[^?#]*)?(?:[?#].*)?', self.page.url):
-                raise FlowError('ZapX 验证码页面地址已变化')
             phase = '填写和提交邮箱验证码'
-            count = await fields.count()
-            if count == 6:
-                for field, digit in zip(await fields.all(), code):
-                    # Some widgets update state on key events and advance focus themselves.
-                    await field.press_sequentially(digit)
-            elif count == 1:
-                await fields.first.press_sequentially(code)
-            else:
-                raise FlowError('无法识别 ZapX 的验证码输入框')
-
-            submit = self.page.get_by_role('button', name=re.compile(
-                r'^(?:Verify(?: code| email| and (?:log in|continue))?|Confirm(?: code)?|Continue|Log in|Sign in)$', re.I,
-            )).filter(visible=True).first
-            if await submit.is_visible() and await submit.is_enabled():
-                await submit.click()
+            await self.submit_code(code)
             phase = '跳转到 ZapX Dashboard'
             await self.page.wait_for_url(lambda url: matches_url(url, DASHBOARD_URL), timeout=TIMEOUT_MS)
         except BrowserTimeout:
@@ -335,6 +364,8 @@ class ZapX:
                         pass
             error_text = ' '.join(errors).lower().replace('_', ' ').replace('-', ' ')
             details.extend(label for label, pattern in LOGIN_ERROR_PATTERNS if re.search(pattern, error_text))
+            if LOGIN_ERROR_PATTERNS[0][0] in details:
+                details.append('请在本地运行 python zap-renew.py --interactive-login')
             raise FlowError(f'等待{phase}超时（{"；".join(details)}）') from None
         finally:
             self.page.remove_listener('response', record_response)

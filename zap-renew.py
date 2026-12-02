@@ -145,8 +145,23 @@ async def run_account(browser, email, target, mailbox, stay_duration, otp_timeou
         if session_valid:
             Logger.log('登录', '已复用本地 ZapX 会话', 'OK')
         elif interactive_login:
-            Logger.log('登录', '请在打开的 Chromium 窗口完成 ZAP 登录和网站要求的验证', 'WAIT')
-            await flow.wait_for_interactive_login()
+            start_uid = None
+            try:
+                if mailbox is not None and mailbox.password:
+                    try:
+                        await asyncio.to_thread(mailbox.connect)
+                        start_uid = await asyncio.to_thread(mailbox.next_uid)
+                    except FlowError as error:
+                        Logger.log('收件', str(error), 'WARN')
+                instruction = '脚本将通过 IMAP 填写邮件验证码' if start_uid is not None else '请手动填写邮件验证码'
+                Logger.log('登录', f'请在打开的浏览器提交邮箱并完成网站验证，{instruction}', 'WAIT')
+                await flow.wait_for_interactive_login(
+                    email=email, mailbox=mailbox if start_uid is not None else None,
+                    start_uid=start_uid, otp_timeout=otp_timeout,
+                )
+            finally:
+                if mailbox is not None:
+                    await asyncio.to_thread(mailbox.close)
             Logger.log('登录', '已进入 Dashboard', 'OK')
         else:
             Logger.log('登录', f'使用 {mailbox.provider} 收件箱接收 ZapX 验证码', 'WAIT')
@@ -207,7 +222,13 @@ async def main(*, interactive_login=False):
                 for index, email in enumerate(accounts, 1):
                     Logger.log('账号', f'处理账号 {index}/{len(accounts)}')
                     try:
-                        mailbox = None if interactive_login else mailbox_for(email, os.environ)
+                        try:
+                            mailbox = mailbox_for(email, os.environ)
+                        except FlowError as error:
+                            if not interactive_login:
+                                raise
+                            Logger.log('收件', str(error), 'WARN')
+                            mailbox = None
                         await run_account(
                             browser, email, target, mailbox, stay_duration, otp_timeout,
                             interactive_login=interactive_login,

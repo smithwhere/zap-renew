@@ -173,6 +173,17 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('private-site-response', str(error.exception))
         mailbox.wait_for_code.assert_not_called()
 
+    async def test_visible_verification_rejection_stops_before_mailbox_poll(self):
+        await self.context.route('**/*', lambda route: route.fulfill(content_type='text/html', body="""
+            <input type="email">
+            <button onclick="document.querySelector('[role=alert]').hidden=false">Continue with email</button>
+            <div role="alert" hidden>Turnstile verification failed</div>
+        """))
+        mailbox = Mock()
+        with self.assertRaisesRegex(FlowError, '人机验证.*--interactive-login'):
+            await asyncio.wait_for(self.flow.login('customer@example.test', mailbox, 15), 5)
+        mailbox.wait_for_code.assert_not_called()
+
     async def test_single_field_can_submit_without_a_verify_button(self):
         async def dispatch(route):
             body = """<input type="email" aria-label="Email address">
@@ -211,6 +222,37 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         finally:
             if not sign_in.done():
                 sign_in.cancel()
+        self.assertEqual(self.page.url, DASHBOARD)
+
+    async def test_interactive_login_uses_mailbox_only_after_user_opens_code_prompt(self):
+        async def dispatch(route):
+            body = """
+                <button onclick="document.querySelector('#code').hidden = false">Finish verification</button>
+                <div id="code" hidden>
+                  <input autocomplete="one-time-code"
+                         oninput="if (this.value === '012345') location.href='/en/dashboard'">
+                </div>
+            """
+            if route.request.url == DASHBOARD:
+                body = '<h1>Dashboard</h1>'
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        mailbox = Mock()
+        mailbox.wait_for_code.return_value = '012345'
+        sign_in = asyncio.create_task(self.flow.wait_for_interactive_login(
+            email='customer@example.test', mailbox=mailbox, start_uid=41, otp_timeout=15,
+        ))
+        try:
+            user_action = self.page.get_by_role('button', name='Finish verification')
+            await user_action.wait_for(timeout=3000)
+            mailbox.wait_for_code.assert_not_called()
+            await user_action.click()
+            await asyncio.wait_for(sign_in, 3)
+        finally:
+            if not sign_in.done():
+                sign_in.cancel()
+        mailbox.wait_for_code.assert_called_once_with(41, 15, 'customer@example.test')
         self.assertEqual(self.page.url, DASHBOARD)
 
     async def test_chooses_matching_link_and_rejects_error_response(self):

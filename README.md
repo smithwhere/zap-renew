@@ -55,7 +55,9 @@ playwright install chromium
 python zap-renew.py --interactive-login
 ```
 
-在打开的 Chromium 窗口，用当前 ZAP 邮箱完成官方登录、邮件验证码和页面要求的验证。脚本进入 Dashboard 后会执行同样的 Legacy Panel 保活步骤。本地会话有效期间，后续运行可以复用。
+在打开的 Chromium 窗口输入当前 ZAP 邮箱，按页面提示完成人机验证并请求邮件验证码。如果本机已设置 `QQ_MAIL_AUTH_CODE`，脚本会在验证码输入框出现后通过 QQ IMAP 读取本次登录的新邮件，并自动填写验证码。也可以在浏览器手动输入邮件验证码。GitHub 仓库的 Secret 仅在工作流中可用，本机需要单独配置。
+
+进入 Dashboard 后，脚本会打开指定 VPS 的 Legacy Panel，访问 Monitoring，返回 Overview 并刷新。后续在同一台电脑运行可复用有效的本地会话。GitHub 托管运行器每次使用独立浏览器，遇到必须由本人完成的验证时会报告失败。
 
 旧配置名 `ACCOUNTS_ZAP` 和 `ACCOUNTS` 仍可用，优先级低于 `ZAP_ACCOUNT`。如需处理多账号，验证码应进入对应的收件箱。各账号使用不同的邮箱凭据或目标 VPS 时分别运行脚本。
 
