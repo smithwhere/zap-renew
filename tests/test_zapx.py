@@ -422,6 +422,73 @@ class ZapXBrowserTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(FlowError, '指向其他 VPS'):
             await self.flow.open_legacy()
 
+    async def test_legacy_navigation_accepts_changed_labels_and_exact_target_link(self):
+        visited = []
+
+        async def dispatch(route):
+            url = route.request.url
+            visited.append(url)
+            if url == DASHBOARD:
+                body = '<a href="/en/services">Products</a>'
+            elif url == SERVICES:
+                body = f'<a href="{TARGET}">Manage existing service</a>'
+            elif url == TARGET:
+                body = OVERVIEW_HTML
+            else:
+                self.fail('Unexpected navigation')
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(DASHBOARD)
+        await self.flow.open_legacy()
+        self.assertEqual(self.flow.page.url, TARGET)
+        self.assertEqual(visited, [DASHBOARD, SERVICES, TARGET])
+
+    async def test_legacy_discovery_retries_dashboard_after_timeout(self):
+        dashboard_visits = 0
+
+        async def dispatch(route):
+            nonlocal dashboard_visits
+            if route.request.url == DASHBOARD:
+                dashboard_visits += 1
+                body = '<h1>Dashboard</h1>' if dashboard_visits == 1 else (
+                    f'<a href="{TARGET}">Open Legacy Panel</a>'
+                )
+            elif route.request.url == TARGET:
+                body = OVERVIEW_HTML
+            else:
+                self.fail('Unexpected navigation')
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(DASHBOARD)
+        with patch('zapx.LEGACY_TIMEOUT_MS', 1000):
+            await self.flow.open_legacy()
+        self.assertEqual(dashboard_visits, 2)
+        self.assertEqual(self.flow.page.url, TARGET)
+
+    async def test_legacy_timeout_identifies_missing_control_without_private_data(self):
+        dashboard_visits = 0
+
+        async def dispatch(route):
+            nonlocal dashboard_visits
+            if route.request.url == DASHBOARD:
+                dashboard_visits += 1
+                body = '<a href="/en/services">My services (1)</a>'
+            elif route.request.url == SERVICES:
+                body = '<h1>private-account@example.test</h1>'
+            else:
+                self.fail('Unexpected navigation')
+            await route.fulfill(content_type='text/html', body=body)
+
+        await self.context.route('**/*', dispatch)
+        await self.page.goto(DASHBOARD)
+        with patch('zapx.LEGACY_TIMEOUT_MS', 1000):
+            with self.assertRaisesRegex(FlowError, '等待 Open in Legacy Panel 入口超时.*2/2.*My services') as error:
+                await self.flow.open_legacy()
+        self.assertEqual(dashboard_visits, 2)
+        self.assertNotIn('private-account@example.test', str(error.exception))
+
     async def test_refresh_must_remain_on_target(self):
         async def dispatch(route):
             if route.request.url == TARGET:
