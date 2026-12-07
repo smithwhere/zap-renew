@@ -29,6 +29,8 @@ OTP_INPUT = ('input[autocomplete=one-time-code]:visible, input[inputmode=numeric
              'input[name="code"]:visible, input[aria-label*="code" i]:visible, '
              'input[placeholder*="code" i]:visible')
 TIMEOUT_MS = 30000
+LEGACY_TIMEOUT_MS = 60000
+LEGACY_NAV_ATTEMPTS = 2
 INTERACTIVE_LOGIN_TIMEOUT_MS = 300000
 LEGACY_FALLBACK_SECONDS = 8
 
@@ -236,17 +238,24 @@ class ZapX:
         self.target = target
 
     def service_nav(self):
-        name = re.compile(r'^(?:My )?services$', re.I)
+        name = re.compile(r'^\s*(?:My\s+)?services(?:\s*\(\d+\))?\s*$', re.I)
         return self.page.get_by_role('link', name=name).or_(
             self.page.get_by_role('button', name=name),
-        ).or_(self.page.get_by_role('tab', name=name)).filter(visible=True)
+        ).or_(self.page.get_by_role('tab', name=name)).or_(
+            self.page.get_by_role('menuitem', name=name),
+        ).or_(self.page.locator('a[href="/en/services"], a[href="/en/services/"], '
+                               'a[href="https://zap-hosting.com/en/services"], '
+                               'a[href="https://zap-hosting.com/en/services/"]')).filter(visible=True)
 
-    @staticmethod
-    def legacy_controls(scope):
-        name = re.compile(r'^Open in Legacy Panel$', re.I)
+    def legacy_controls(self, scope):
+        name = re.compile(r'^\s*(?:Open\s+(?:in\s+)?(?:the\s+)?Legacy\s+Panel|'
+                          r'Legacy\s+Panel|Go\s+to\s+(?:the\s+)?Legacy\s+Panel)\s*$', re.I)
+        # Exact target links are safe even if the accessible label changed.
+        target = self.target.rstrip('/')
+        direct = scope.locator(f'a[href="{target}"], a[href="{target}/"]')
         return scope.get_by_role('link', name=name).or_(
             scope.get_by_role('button', name=name),
-        ).filter(visible=True)
+        ).or_(scope.get_by_role('menuitem', name=name)).or_(direct).filter(visible=True)
 
     async def has_session(self):
         await self.page.goto(DASHBOARD_URL, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
@@ -489,15 +498,57 @@ class ZapX:
         return (parsed.netloc == LEGACY_HOST and LEGACY_PATH.fullmatch(parsed.path)
                 and not matches_url(url, self.target))
 
+    def legacy_location(self):
+        # Log only fixed categories, never account data, URL parameters, HTML or cookies.
+        if matches_url(self.page.url, self.target):
+            return '目标 Overview'
+        parsed = urlsplit(self.page.url)
+        if parsed.hostname == 'zap-hosting.com':
+            if parsed.path.rstrip('/') == '/en/dashboard':
+                return 'Dashboard'
+            if parsed.path.rstrip('/') == '/en/services':
+                return 'My services'
+            if parsed.path.startswith('/en/login'):
+                return '登录页'
+            return 'ZapX 其他页面'
+        if parsed.hostname == LEGACY_HOST:
+            return 'Legacy 其他页面'
+        return '其他页面'
+
+    async def find_legacy_entry(self, service_name):
+        for attempt in range(1, LEGACY_NAV_ATTEMPTS + 1):
+            phase = '处理 Cookie 提示'
+            try:
+                await self.accept_cookies()
+                controls = self.legacy_controls(self.page)
+                nav = self.service_nav()
+                phase = '等待 My services 或 Legacy Panel 入口'
+                print(f'[VPS] {phase}（第 {attempt}/{LEGACY_NAV_ATTEMPTS} 次）', flush=True)
+                await controls.or_(nav).first.wait_for(timeout=LEGACY_TIMEOUT_MS)
+                if not await controls.count() and await nav.count():
+                    phase = '点击 My services'
+                    await self.accept_cookies()
+                    await nav.first.click(timeout=LEGACY_TIMEOUT_MS)
+                phase = '等待 Open in Legacy Panel 入口'
+                await controls.first.wait_for(timeout=LEGACY_TIMEOUT_MS)
+                return await self.select_legacy_control(controls, service_name)
+            except BrowserTimeout:
+                location = self.legacy_location()
+                message = f'{phase}超时（第 {attempt}/{LEGACY_NAV_ATTEMPTS} 次，页面：{location}）'
+                print(f'[VPS] {message}', flush=True)
+                # Retry discovery, not the Legacy sign-in action or access-denial errors.
+                if attempt == LEGACY_NAV_ATTEMPTS or location not in ('Dashboard', 'My services', 'ZapX 其他页面'):
+                    raise FlowError(message) from None
+                try:
+                    await self.page.goto(DASHBOARD_URL, wait_until='domcontentloaded', timeout=LEGACY_TIMEOUT_MS)
+                except BrowserTimeout:
+                    raise FlowError('重新打开 Dashboard 超时') from None
+                if self.legacy_location() != 'Dashboard':
+                    raise FlowError('重试时未返回 Dashboard，请检查登录会话') from None
+
     async def open_legacy(self, service_name=''):
-        await self.accept_cookies()
-        controls = self.legacy_controls(self.page)
-        nav = self.service_nav()
-        await controls.or_(nav).first.wait_for(timeout=TIMEOUT_MS)
-        if not await controls.count() and await nav.count():
-            await nav.first.click()
-        await controls.first.wait_for(timeout=TIMEOUT_MS)
-        control = await self.select_legacy_control(controls, service_name)
+        control = await self.find_legacy_entry(service_name)
+        print('[VPS] 已定位旧面板入口，等待目标 Overview', flush=True)
 
         context = self.page.context
         source_url = self.page.url
@@ -509,15 +560,17 @@ class ZapX:
                 responses.append(response)
 
         context.on('response', record)
+        phase = '点击 Legacy Panel 入口'
         try:
-            await control.click()
+            await control.click(timeout=LEGACY_TIMEOUT_MS)
+            phase = '等待 Legacy Panel 跳转至目标 Overview'
             started = time.monotonic()
-            deadline = started + TIMEOUT_MS / 1000
+            deadline = started + LEGACY_TIMEOUT_MS / 1000
             while time.monotonic() < deadline:
                 candidates = [page for page in context.pages if page not in others]
                 for page in candidates:
                     if matches_url(page.url, self.target):
-                        await page.wait_for_load_state('domcontentloaded', timeout=TIMEOUT_MS)
+                        await page.wait_for_load_state('domcontentloaded', timeout=LEGACY_TIMEOUT_MS)
                         if not matches_url(page.url, self.target):
                             continue
                         response = responses[-1] if responses else None
@@ -529,11 +582,13 @@ class ZapX:
                 if (candidates == [self.page] and matches_url(self.page.url, source_url)
                         and time.monotonic() - started >= LEGACY_FALLBACK_SECONDS):
                     # The dashboard action can establish the Legacy session without a visible popup.
-                    response = await self.page.goto(self.target, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+                    response = await self.page.goto(self.target, wait_until='domcontentloaded', timeout=LEGACY_TIMEOUT_MS)
                     await self.check_vps(self.page, response, '打开')
                     return
                 await asyncio.sleep(0.25)
-            raise FlowError('Open in Legacy Panel 未跳转到指定 VPS overview')
+            raise FlowError(f'Open in Legacy Panel 未跳转到指定 VPS overview（页面：{self.legacy_location()}）')
+        except BrowserTimeout:
+            raise FlowError(f'{phase}超时（页面：{self.legacy_location()}）') from None
         finally:
             context.remove_listener('response', record)
 
@@ -558,16 +613,37 @@ class ZapX:
         if not ready:
             raise FlowError(f'{action}后未确认指定 VPS 页面已加载')
 
-    async def visit_monitoring(self):
-        await self.accept_cookies(wait_for_banner=True)
-        monitoring = self.target.rstrip('/').rsplit('/', 1)[0] + '/monitoring/'
-        response = await self.page.goto(monitoring, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
-        await self.check_vps(self.page, response, '打开 Monitoring', expected_url=monitoring)
+    async def read_vps_page(self, url, action):
+        for attempt in range(1, LEGACY_NAV_ATTEMPTS + 1):
+            print(f'[VPS] {action}（第 {attempt}/{LEGACY_NAV_ATTEMPTS} 次）', flush=True)
+            try:
+                response = await self.page.goto(url, wait_until='domcontentloaded', timeout=LEGACY_TIMEOUT_MS)
+            except BrowserTimeout:
+                location = self.legacy_location()
+                if attempt == LEGACY_NAV_ATTEMPTS or location not in ('目标 Overview', 'Legacy 其他页面'):
+                    raise FlowError(f'{action}超时（页面：{location}）') from None
+                print(f'[VPS] {action}超时，重试一次只读页面加载', flush=True)
+                continue
+            await self.check_vps(self.page, response, action, expected_url=url)
+            return
 
-        response = await self.page.goto(self.target, wait_until='domcontentloaded', timeout=TIMEOUT_MS)
-        await self.check_vps(self.page, response, '返回 Overview')
+    async def visit_monitoring(self):
+        try:
+            await self.accept_cookies(wait_for_banner=True)
+        except BrowserTimeout:
+            raise FlowError('Legacy Panel Cookie 提示处理超时') from None
+        monitoring = self.target.rstrip('/').rsplit('/', 1)[0] + '/monitoring/'
+        await self.read_vps_page(monitoring, '打开 Monitoring')
+        await self.read_vps_page(self.target, '返回 Overview')
 
     async def refresh(self, stay_duration):
         await asyncio.sleep(stay_duration)
-        response = await self.page.reload(wait_until='domcontentloaded', timeout=TIMEOUT_MS)
+        try:
+            response = await self.page.reload(wait_until='domcontentloaded', timeout=LEGACY_TIMEOUT_MS)
+        except BrowserTimeout:
+            if self.legacy_location() != '目标 Overview':
+                raise FlowError(f'刷新超时（页面：{self.legacy_location()}）') from None
+            print('[VPS] 刷新超时，重试只读页面加载', flush=True)
+            await self.read_vps_page(self.target, '刷新重试')
+            return
         await self.check_vps(self.page, response, '刷新')
