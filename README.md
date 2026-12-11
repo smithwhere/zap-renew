@@ -37,7 +37,7 @@
 
 在 **Actions → ZAP Renew → Run workflow** 中选分支并手动运行。工作流的 `ZAP_VPS_URL` 指向当前 Legacy VPS overview。修改目标时使用目标 VPS 的完整 Legacy overview 地址，例如 `https://legacy.zap-hosting.com/en/customer/vserver/show/<id>/overview/`。
 
-GitHub Actions 的每次执行均使用新浏览器会话。工作流在北京时间每周一 08:00 定时运行，每周三 08:00 检查周一的定时运行是否缺失或失败，并在需要时补跑。工作流也可以手动触发。运行成功表示已加载指定 VPS 的 Monitoring 并刷新 Overview。旧面板按钮没有打开新页时，脚本在同一浏览器会话中访问配置的 Overview 地址，并校验页面已通过认证。QQ SMTP 接受投递后，由邮件服务商负责投递到收件箱。独立的失败通知工作流会在主工作流失败或超时时发送运行链接。
+GitHub Actions 的每次执行均使用新浏览器会话。工作流已取消定时运行，仅支持手动触发。运行成功表示已加载指定 VPS 的 Monitoring 并刷新 Overview。旧面板按钮没有打开新页时，脚本在同一浏览器会话中访问配置的 Overview 地址，并校验页面已通过认证。QQ SMTP 接受投递后，由邮件服务商负责投递到收件箱。独立的失败通知工作流会在主工作流失败或超时时发送运行链接。
 
 ## 本地和青龙面板
 
